@@ -77,7 +77,9 @@ The text servers speak the [Hugging Face Text Embeddings Inference (TEI)](https:
 - `POST /embed_bed?pooling=mean` takes a raw BED file as the body (plain, or gzipped with `Content-Type: application/gzip`) and returns `{"embeddings": [[...]]}`: one vector, the float32 mean of the region vectors, the same as `np.mean(Region2VecExModel.encode(regions), axis=0)`.
 - Errors return a non-2xx status with `{"error": "...", "error_type": "..."}`.
 
-At startup bbconf calls each server's `/info` and stops if the server's model is not the one named in `path`, or if its vector size differs from the Qdrant collection's. If a server can't be reached, bbconf logs a warning and starts anyway.
+At startup bbconf calls each server's `/info` and stops if the server's model is not the one named in `path`, or if its vector size differs from the Qdrant collection's. If a server can't be reached, bbconf logs a warning and starts anyway. A request that gets 429 or 503, or can't connect, is retried within its time budget, after the server's `Retry-After`.
+
+Both the servers and the in-process models are reached through one client, vendored in `bbconf/_vendor/embedclient`. Do not edit that folder.
 
 ## Database migrations
 

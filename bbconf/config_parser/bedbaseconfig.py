@@ -5,7 +5,7 @@ import logging
 import os
 import warnings
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import Literal
 
 import boto3
 import joblib
@@ -19,7 +19,6 @@ from botocore.exceptions import BotoCoreError, EndpointConnectionError
 from geniml.search import BED2BEDSearchInterface
 from geniml.search.backends import BiVectorBackend, QdrantBackend
 from geniml.search.interfaces import BiVectorSearchInterface
-from geniml.search.query2vec import BED2Vec
 from qdrant_client import QdrantClient, models
 from umap import UMAP
 from zarr import Group as Z_GROUP
@@ -44,12 +43,6 @@ from bbconf.models.base_models import FileModel
 from bbconf.models.bed_models import BedFiles, BedPlots
 from bbconf.models.bedset_models import BedSetPlots
 from bbconf.models.drs_models import AccessMethod, AccessURL
-
-if TYPE_CHECKING:
-    # model libraries are imported only when a model is loaded locally
-    from fastembed import TextEmbedding
-    from geniml.region2vec.main import Region2VecExModel
-    from sentence_transformers import SparseEncoder
 
 _LOGGER = logging.getLogger(PKG_NAME)
 
@@ -83,16 +76,10 @@ class BedBaseConfig:
             init_ml = False
 
         if init_ml:
-            self.dense_encoder: TextEmbedding | TextEmbeddingServer = (
-                self._init_dense_encoder()
-            )
-            self.sparse_encoder: SparseEncoder | TextEmbeddingServer | None = (
-                self._init_sparce_model()
-            )
+            self.dense_encoder: TextEmbeddingServer = self._init_dense_encoder()
+            self.sparse_encoder: TextEmbeddingServer | None = self._init_sparce_model()
             self.umap_encoder: UMAP | None = self._init_umap_model()
-            self.r2v_encoder: Region2VecExModel | RegionEmbeddingServer | None = (
-                self._init_r2v_encoder()
-            )
+            self.r2v_encoder: RegionEmbeddingServer | None = self._init_r2v_encoder()
             self._check_server_dims()
             text_dim = self._text_dim()
 
@@ -387,7 +374,7 @@ class BedBaseConfig:
         self,
         qdrant_file_backend: QdrantBackend,
         qdrant_text_backend: QdrantBackend,
-        text_encoder: TextEmbedding | TextEmbeddingServer,
+        text_encoder: TextEmbeddingServer,
     ) -> BiVectorSearchInterface | None:
         """
         Create BiVectorSearchInterface object using credentials provided in config file.
@@ -415,7 +402,7 @@ class BedBaseConfig:
     def _init_b2b_search_interface(
         self,
         qdrant_file_backend: QdrantBackend,
-        region_encoder: Region2VecExModel | RegionEmbeddingServer | str,
+        region_encoder: RegionEmbeddingServer,
     ) -> BED2BEDSearchInterface | None:
         """
         Create Bed 2 BED search interface and return this object.
@@ -427,11 +414,7 @@ class BedBaseConfig:
             _LOGGER.info("Initializing search bed 2 bed search interfaces...")
             return BED2BEDSearchInterface(
                 backend=qdrant_file_backend,
-                query2vec=(
-                    region_encoder
-                    if isinstance(region_encoder, RegionEmbeddingServer)
-                    else BED2Vec(model=region_encoder)
-                ),
+                query2vec=region_encoder,
             )
         except Exception as e:
             _LOGGER.error("Error in creating BED2BEDSearchInterface object: " + str(e))
@@ -441,24 +424,26 @@ class BedBaseConfig:
             )
             return None
 
-    def _init_r2v_encoder(self) -> Region2VecExModel | RegionEmbeddingServer | None:
+    def _init_r2v_encoder(self) -> RegionEmbeddingServer | None:
         """
-        Create Region2VecExModel object using credentials provided in config file,
-        or a client for the region embedding server, if one is configured
+        Create the region encoder for the model in `path`: a client for the region
+        embedding server, if one is configured, or the model run in this process.
         """
         if self._servers.region_url:
             server = RegionEmbeddingServer(
-                self._servers.region_url, self._servers.api_key
+                self.config.path.region2vec,
+                url=self._servers.region_url,
+                api_key=self._servers.api_key,
             )
-            server.check(self.config.path.region2vec)
+            server.check()
             return server
         try:
-            from geniml.region2vec.main import Region2VecExModel
-
             _LOGGER.info(
                 f"Initializing region2vec encoder... Model used: {self.config.path.region2vec}"
             )
-            return Region2VecExModel(self.config.path.region2vec)
+            server = RegionEmbeddingServer(self.config.path.region2vec)
+            server.check()
+            return server
         except Exception as e:
             _LOGGER.error(f"Error in creating Region2VecExModel object: {e}")
             warnings.warn(
@@ -466,57 +451,64 @@ class BedBaseConfig:
             )
             return None
 
-    def _init_dense_encoder(self) -> TextEmbedding | TextEmbeddingServer:
+    def _init_dense_encoder(self) -> TextEmbeddingServer:
         """
-        Initialize dense model from the specified path or huggingface model hub,
-        or a client for the text embedding server, if one is configured
+        Create the dense encoder for the model in `path`: a client for the text
+        embedding server, if one is configured, or the model run in this process.
         """
-        if self._servers.text_url:
-            server = TextEmbeddingServer(self._servers.text_url, self._servers.api_key)
-            server.check(self.config.path.text2vec)
-            return server
-        from fastembed import TextEmbedding
-
-        _LOGGER.info(
-            f"Initializing dense encoder... Model used: {self.config.path.text2vec}"
+        if not self._servers.text_url:
+            _LOGGER.info(
+                f"Initializing dense encoder... Model used: {self.config.path.text2vec}"
+            )
+        server = TextEmbeddingServer(
+            self.config.path.text2vec,
+            url=self._servers.text_url,
+            api_key=self._servers.api_key,
         )
-        dense_encoder = TextEmbedding(self.config.path.text2vec)
-        return dense_encoder
+        server.check()
+        return server
 
-    def _init_sparce_model(self) -> SparseEncoder | TextEmbeddingServer | None:
+    def _init_sparce_model(self) -> TextEmbeddingServer | None:
         """
-        Initialize SparseEncoder model from the specified path or huggingface model hub,
-        or a client for the sparse embedding server, if one is configured
+        Create the sparse encoder for the model in `path`: a client for the sparse
+        embedding server, if one is configured, or the model run in this process.
         """
         if self._servers.sparse_url:
             server = TextEmbeddingServer(
-                self._servers.sparse_url, self._servers.api_key
+                self.config.path.sparse_model,
+                kind="sparse",
+                url=self._servers.sparse_url,
+                api_key=self._servers.api_key,
+                expected_dtype=None,  # a quantized SPLADE server is accepted
             )
-            server.check(self.config.path.sparse_model)
+            server.check()
             return server
         try:
-            from sentence_transformers import SparseEncoder
-
             _LOGGER.info(
                 f"Initializing sparse encoder... Model used: {self.config.path.sparse_model}"
             )
-            sparse_encoder = SparseEncoder(self.config.path.sparse_model)
+            # the full repository name and sentence-transformers' SparseEncoder
+            # make the vectors the sparse index was built with
+            server = TextEmbeddingServer(
+                self.config.path.sparse_model,
+                kind="sparse",
+                local_engine="sentence-transformers",
+            )
+            server.check()
+            return server
         except Exception as e:
             _LOGGER.error(f"Error in creating SparseEncoder object: {e}")
             warnings.warn(f"Error in creating SparseEncoder object: {e}", UserWarning)
             return None
-        return sparse_encoder
 
     def _text_dim(self) -> int | None:
         """
         Size of the dense text vectors, used when creating Qdrant collections
         """
-        if isinstance(self.dense_encoder, TextEmbeddingServer):
-            # None only if the server was down at startup and there is no collection
-            return self.dense_encoder.dim or self._collection_dim(
-                self.config.qdrant.hybrid_collection, "dense"
-            )
-        return int(self.dense_encoder.get_embedding_size(self._config.path.text2vec))
+        # None only if the server was down at startup and there is no collection
+        return self.dense_encoder.dim or self._collection_dim(
+            self.config.qdrant.hybrid_collection, "dense"
+        )
 
     def _collection_dim(self, collection: str | None, vector: str | None = None):
         """
@@ -540,12 +532,12 @@ class BedBaseConfig:
             (self.dense_encoder, qdrant.text_collection, None),
             (self.r2v_encoder, qdrant.file_collection, None),
         ):
-            if not isinstance(server, (TextEmbeddingServer, RegionEmbeddingServer)):
+            if server is None or not server.remote:
                 continue
             size = self._collection_dim(collection, vector)
             if server.dim and size and server.dim != size:
                 raise EmbeddingServerError(
-                    f"{server.kind} server at {server.url} returns {server.dim}-d "
+                    f"{server.label} server at {server.url} returns {server.dim}-d "
                     f"vectors, but Qdrant collection '{collection}' holds {size}-d"
                 )
 

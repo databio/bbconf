@@ -78,6 +78,7 @@ testpaths = ["tests"]
 
 [tool.ruff]
 line-length = 88
+extend-exclude = ["bbconf/_vendor"]
 
 [tool.ruff.lint]
 select = ["E", "F", "I"]

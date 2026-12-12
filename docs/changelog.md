@@ -3,6 +3,10 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
+## [Unreleased]
+### Changed:
+- Text and region embeddings, from a server or from the in-process models, now go through one vendored client (`bbconf/_vendor/embedclient`). Requests that get 429 or 503, or can't connect, are retried within a time budget, and a text server must serve float32 vectors and truncate at 256 tokens (the sparse server is not checked for either). The in-process models and their vectors are unchanged.
+
 ## [0.17.0] - 2026-11-20
 ### Added:
 - Optional `embedding_server` config block: get text (dense and sparse) embeddings from TEI servers and region embeddings from a region embedding server, instead of loading the models in-process. Startup checks each server's model against `path`.
