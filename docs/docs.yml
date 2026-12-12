@@ -3,6 +3,7 @@ nav:
   - BBConf: README.md
   - Overview: overview.md
   - API reference: bbc_api.md
+  - Region embedding API v1: region-embedding-api-v1.md
   - Changelog: changelog.md
 
 renderers:

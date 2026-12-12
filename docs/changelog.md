@@ -3,9 +3,18 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
-## [Unreleased]
+## [0.18.0] - unreleased
+### Added:
+- The region embedding API v1 spec, `docs/region-embedding-api-v1.md`: the contract a region embedding server implements for `embedding_server.region_url`.
+
 ### Changed:
 - Text and region embeddings, from a server or from the in-process models, now go through one vendored client (`bbconf/_vendor/embedclient`). Requests that get 429 or 503, or can't connect, are retried within a time budget, and a text server must serve float32 vectors and truncate at 256 tokens (the sparse server is not checked for either). The in-process models and their vectors are unchanged.
+- An embedding server's missing model (404) or rejected key (401, 403) is remembered: restart bbconf after fixing it.
+- umap is imported only when `path.umap_model` is set, which saves about 160 MB in a server without a UMAP model.
+
+### Fixed:
+- With Qdrant off, `bed.get_neighbours()` and `bed.get_embedding()` raise `QdrantInstanceNotInitializedError` instead of `AttributeError`, and the config sets every search attribute to None.
+- Bedset track hubs: `trackDb.txt` values taken from submitted names and descriptions are now valid for UCSC.
 
 ## [0.17.0] - 2026-11-20
 ### Added:
