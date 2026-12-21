@@ -5,10 +5,9 @@ import logging
 import os
 import warnings
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import boto3
-import joblib
 import qdrant_client
 import requests
 import s3fs
@@ -20,7 +19,6 @@ from geniml.search import BED2BEDSearchInterface
 from geniml.search.backends import BiVectorBackend, QdrantBackend
 from geniml.search.interfaces import BiVectorSearchInterface
 from qdrant_client import QdrantClient, models
-from umap import UMAP
 from zarr import Group as Z_GROUP
 
 from bbconf.config_parser.const import (
@@ -43,6 +41,10 @@ from bbconf.models.base_models import FileModel
 from bbconf.models.bed_models import BedFiles, BedPlots
 from bbconf.models.bedset_models import BedSetPlots
 from bbconf.models.drs_models import AccessMethod, AccessURL
+
+if TYPE_CHECKING:
+    # imported only when a UMAP model is configured: it takes ~160 MB of memory
+    from umap import UMAP
 
 _LOGGER = logging.getLogger(PKG_NAME)
 
@@ -551,6 +553,9 @@ class BedBaseConfig:
                 "UMAP model path is not specified in the configuration, and won't be used."
             )
             return None
+
+        import joblib
+        from umap import UMAP
 
         model_path = self.config.path.umap_model
         umap_model = None
