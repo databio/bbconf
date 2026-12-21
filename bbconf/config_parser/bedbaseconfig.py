@@ -74,11 +74,12 @@ class BedBaseConfig:
         self._servers = self._config.embedding_server or ConfigEmbeddingServer()
 
         try:
-            self.qdrant_client: QdrantClient = self._init_qdrant_client()
+            self.qdrant_client: QdrantClient | None = self._init_qdrant_client()
         except Exception as err:
             _LOGGER.error(
                 f"Unable to create Qdrant client. Skipping ML model initialization. Error: {err}"
             )
+            self.qdrant_client = None
             init_ml = False
 
         if init_ml:
@@ -124,11 +125,14 @@ class BedBaseConfig:
             _LOGGER.info(
                 "Skipping initialization of ML models, init_ml parameter set to False."
             )
+            self.dense_encoder = None
+            self.sparse_encoder = None
+            self.umap_encoder: UMAP | None = None
             self.r2v_encoder = None
+            self.qdrant_file_backend = None
+            self._qdrant_text_backend = None
             self.b2b_search_interface = None
             self.bivec_search_interface = None
-            self.umap_encoder: UMAP | None = None
-            self.sparse_encoder = None
 
         self._boto3_client = self._init_boto3_client()
 

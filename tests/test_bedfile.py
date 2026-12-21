@@ -1,4 +1,5 @@
 import os
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -8,12 +9,17 @@ from sqlalchemy.orm import Session
 from sqlalchemy.sql import select
 
 from bbconf.bbagent import BedBaseAgent
+from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 from bbconf.const import DEFAULT_LICENSE
 from bbconf.db_utils import Bed, Files
-from bbconf.exceptions import BedFIleExistsError, BEDFileNotFoundError
-from bbconf.modules.bedfiles import _bed_id_from_point_id
+from bbconf.exceptions import (
+    BedFIleExistsError,
+    BEDFileNotFoundError,
+    QdrantInstanceNotInitializedError,
+)
+from bbconf.modules.bedfiles import BedAgentBedFile, _bed_id_from_point_id
 
-from .conftest import DATA_PATH, SERVICE_UNAVAILABLE, get_bbagent
+from .conftest import CONFIG_PATH, DATA_PATH, SERVICE_UNAVAILABLE, get_bbagent
 from .utils import BED_TEST_ID, BEDSET_TEST_ID, ContextManagerDBTesting
 
 
@@ -404,3 +410,31 @@ class TestVectorSearch:
             qdrant_cfg.hybrid_collection,
         ):
             assert bbagent_obj.config.qdrant_client.collection_exists(collection)
+
+
+@pytest.mark.parametrize("method", ["get_neighbours", "get_embedding"])
+def test_qdrant_off_raises_not_initialized(method):
+    """With no Qdrant file backend, the readers raise a clear error, not AttributeError."""
+    bed_agent = object.__new__(BedAgentBedFile)
+    bed_agent.config = SimpleNamespace(qdrant_file_backend=None)
+    bed_agent.exists = lambda identifier: True
+    with pytest.raises(QdrantInstanceNotInitializedError):
+        getattr(bed_agent, method)(BED_TEST_ID)
+
+
+@pytest.mark.skipif(SERVICE_UNAVAILABLE, reason="Database is not available")
+def test_config_without_ml_defines_qdrant_attrs():
+    config = BedBaseConfig(CONFIG_PATH, init_ml=False)
+    assert config.qdrant_file_backend is None
+    assert config._qdrant_text_backend is None
+    assert config.dense_encoder is None
+
+
+@pytest.mark.skipif(SERVICE_UNAVAILABLE, reason="Database is not available")
+def test_config_qdrant_client_failure_defines_qdrant_attrs(mocker):
+    mocker.patch.object(
+        BedBaseConfig, "_init_qdrant_client", side_effect=RuntimeError("down")
+    )
+    config = BedBaseConfig(CONFIG_PATH)
+    assert config.qdrant_client is None
+    assert config.qdrant_file_backend is None

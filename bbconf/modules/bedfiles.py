@@ -406,6 +406,10 @@ class BedAgentBedFile:
         """
         if not self.exists(identifier):
             raise BEDFileNotFoundError(f"Bed file with id: {identifier} not found.")
+        if not isinstance(self.config.qdrant_file_backend, QdrantBackend):
+            raise QdrantInstanceNotInitializedError(
+                "Qdrant file backend is not available."
+            )
         s = identifier
         try:
             results = self.config.qdrant_file_backend.qd_client.query_points(
@@ -538,6 +542,10 @@ class BedAgentBedFile:
         """
         if not self.exists(identifier):
             raise BEDFileNotFoundError(f"Bed file with id: {identifier} not found.")
+        if not isinstance(self.config.qdrant_file_backend, QdrantBackend):
+            raise QdrantInstanceNotInitializedError(
+                "Qdrant file backend is not available."
+            )
         result = self.config.qdrant_file_backend.qd_client.retrieve(
             collection_name=self.config.config.qdrant.file_collection,
             ids=[identifier],
