@@ -1,3 +1,4 @@
+import hashlib
 import os
 from types import SimpleNamespace
 
@@ -11,7 +12,7 @@ from sqlalchemy.sql import select
 from bbconf.bbagent import BedBaseAgent
 from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 from bbconf.const import DEFAULT_LICENSE
-from bbconf.db_utils import Bed, Files
+from bbconf.db_utils import Bed, BedMetadata, Files
 from bbconf.exceptions import (
     BedFIleExistsError,
     BEDFileNotFoundError,
@@ -317,7 +318,7 @@ def _ml_unavailable() -> bool:
     if SERVICE_UNAVAILABLE:
         return True
     config = get_bbagent().config
-    if getattr(config, "bivec_search_interface", None) is None:
+    if config.qdrant_file_backend is None:
         return True
     try:
         config.qdrant_client.get_collections()
@@ -327,16 +328,11 @@ def _ml_unavailable() -> bool:
 
 
 ML_UNAVAILABLE = _ml_unavailable()
-QDRANT_TEXT_POINT_ID = "00000000-0000-0000-0000-000000000001"
 
 
 @pytest.fixture()
 def qdrant_bed_point(bbagent_obj):
-    """Load one BED vector and one matching text vector into Qdrant.
-
-    The text vector is the real dense embedding of a metadata phrase, and its
-    payload points at BED_TEST_ID, so a bivec text search can find the BED.
-    """
+    """Load one BED vector into Qdrant."""
     config = bbagent_obj.config
     qdrant_cfg = config.config.qdrant
     file_dim = config.qdrant_client.get_collection(
@@ -347,20 +343,10 @@ def qdrant_bed_point(bbagent_obj):
         vectors=np.random.default_rng(0).random((1, file_dim)),
         payloads=[{"description": "test bed"}],
     )
-    text_vec = next(iter(config.dense_encoder.embed(["CTCF ChIP-seq in K562"])))
-    config._qdrant_text_backend.load(
-        ids=[QDRANT_TEXT_POINT_ID],
-        vectors=np.array([text_vec]),
-        payloads=[{"matched_files": [BED_TEST_ID]}],
-    )
     yield
     config.qdrant_client.delete(
         collection_name=qdrant_cfg.file_collection,
         points_selector=PointIdsList(points=[BED_TEST_ID]),
-    )
-    config.qdrant_client.delete(
-        collection_name=qdrant_cfg.text_collection,
-        points_selector=PointIdsList(points=[QDRANT_TEXT_POINT_ID]),
     )
 
 
@@ -373,16 +359,6 @@ def _file_points_count(bbagent_obj) -> int:
 
 @pytest.mark.skipif(ML_UNAVAILABLE, reason="ML models or Qdrant server unavailable")
 class TestVectorSearch:
-    def test_text_to_bed_search(self, bbagent_obj, qdrant_bed_point):
-        with ContextManagerDBTesting(config=bbagent_obj.config, add_data=True):
-            return_result = bbagent_obj.bed.text_to_bed_search("CTCF ChIP-seq")
-
-            assert return_result.count == 1
-            assert len(return_result.results) == 1
-            # Qdrant returns dashed UUIDs; search results use the plain BED id.
-            assert return_result.results[0].id == BED_TEST_ID
-            assert return_result.results[0].metadata.id == BED_TEST_ID
-
     def test_bed_to_bed_search(self, bbagent_obj, qdrant_bed_point):
         if bbagent_obj.config.b2b_search_interface is None:
             pytest.skip("Region2vec model unavailable")
@@ -404,12 +380,96 @@ class TestVectorSearch:
     def test_qdrant_collections_created(self, bbagent_obj):
         """Agent init creates every configured Qdrant collection."""
         qdrant_cfg = bbagent_obj.config.config.qdrant
-        for collection in (
-            qdrant_cfg.file_collection,
-            qdrant_cfg.text_collection,
-            qdrant_cfg.hybrid_collection,
-        ):
+        for collection in (qdrant_cfg.file_collection, qdrant_cfg.hybrid_collection):
             assert bbagent_obj.config.qdrant_client.collection_exists(collection)
+
+
+class _FakeTextModels:
+    """Dense and sparse models whose vectors depend only on the text."""
+
+    def __init__(self):
+        self.calls = []
+
+    @staticmethod
+    def _digest(text: str) -> bytes:
+        return hashlib.sha256(text.encode()).digest()
+
+    def embed(self, texts):
+        self.calls.append(len(texts))
+        return [np.frombuffer(self._digest(t)[:8], np.uint8) / 255 for t in texts]
+
+    def embed_sparse(self, texts):
+        return [
+            (
+                sorted(set(self._digest(t)[8:12])),
+                [0.5] * len(set(self._digest(t)[8:12])),
+            )
+            for t in texts
+        ]
+
+
+class _FakeQdrant:
+    def __init__(self):
+        self.points = {}
+
+    def upsert(self, collection_name, points, wait=True):
+        self.points.update({p.id: p for p in points})
+        return SimpleNamespace(status="completed")
+
+
+@pytest.mark.skipif(SERVICE_UNAVAILABLE, reason="Database is not available")
+def test_reindex_hybrid_search_batches_write_the_same_points(bbagent_obj):
+    """
+    Embedding files a batch at a time writes the same Qdrant points as one file
+    at a time: each file keeps its own vectors, none is skipped at a batch edge,
+    and every file ends up marked as indexed.
+    """
+    engine = bbagent_obj.config.db_engine.engine
+
+    def reindex(batch):
+        models, qdrant = _FakeTextModels(), _FakeQdrant()
+        bed_agent = object.__new__(BedAgentBedFile)
+        bed_agent._sa_engine = engine
+        bed_agent.config = SimpleNamespace(
+            dense_encoder=models,
+            sparse_encoder=models,
+            qdrant_client=qdrant,
+            config=SimpleNamespace(qdrant=SimpleNamespace(hybrid_collection="h")),
+        )
+        bed_agent.reindex_hybrid_search(batch=batch, purge=True)
+        with Session(engine) as session:
+            assert all(session.scalars(select(Bed.indexed)))
+        return models.calls, qdrant.points
+
+    with ContextManagerDBTesting(config=bbagent_obj.config):
+        with Session(engine) as session:
+            for i, cell_line in enumerate(["K562", "HepG2", "GM12878", "A549", "HeLa"]):
+                bed_id = f"{i:032x}"
+                session.add(
+                    Bed(id=bed_id, name=f"file {i}", description=f"summary {i}")
+                )
+                session.add(
+                    BedMetadata(
+                        id=bed_id,
+                        species_name="Homo sapiens",
+                        cell_line=cell_line,
+                        cell_type="",
+                        tissue="",
+                        target="CTCF",
+                        treatment="",
+                        assay="ChIP-seq",
+                    )
+                )
+            session.query(Bed).update({Bed.genome_alias: "hg38"})
+            session.commit()
+
+        one_calls, one_by_one = reindex(batch=1)
+        batch_calls, batched = reindex(batch=2)
+
+    assert one_calls == [1] * 5
+    assert batch_calls == [2, 2, 1]
+    assert len(batched) == 5
+    assert batched == one_by_one
 
 
 @pytest.mark.parametrize("method", ["get_neighbours", "get_embedding"])
@@ -426,7 +486,6 @@ def test_qdrant_off_raises_not_initialized(method):
 def test_config_without_ml_defines_qdrant_attrs():
     config = BedBaseConfig(CONFIG_PATH, init_ml=False)
     assert config.qdrant_file_backend is None
-    assert config._qdrant_text_backend is None
     assert config.dense_encoder is None
 
 

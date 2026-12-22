@@ -1321,86 +1321,13 @@ class BedAgentBedFile:
             )
         return self.config.r2v_encoder.forward(bed_file).reshape(1, -1)
 
-    def _embed_sparse(self, text: str, query: bool = False) -> models.SparseVector:
+    def _embed_sparse(self, query: str) -> models.SparseVector:
         """
-        Create sparse embedding for text, with the local model or the server.
-        query=True for a search query (short budget).
+        Sparse vector of one search query, with the local model or the server
+        (short budget).
         """
-        indices, values = self.config.sparse_encoder.embed_sparse(text, query=query)
+        indices, values = self.config.sparse_encoder.forward_sparse(query)
         return models.SparseVector(indices=indices, values=values)
-
-    def _get_umap_file(self, bed_file: str | GRegionSet) -> np.ndarray:
-        """
-        Create UMAP for bed file.
-
-        Args:
-            bed_file: Bed file path or region set.
-        """
-
-        if self.config.umap_encoder is None:
-            raise BedBaseConfError("UMAP model is not initialized.")
-
-        bed_embedding = self._embed_file(bed_file)
-        bed_umap = self.config.umap_encoder.transform(bed_embedding)
-        return bed_umap
-
-    def text_to_bed_search(
-        self,
-        query: str,
-        limit: int = 10,
-        offset: int = 0,
-        with_metadata: bool = True,
-    ) -> BedListSearchResult:
-        """
-        Search for bed files by text query in qdrant database.
-        This is bivec_search.
-
-        Args:
-            query: Text query.
-            limit: Number of results to return.
-            offset: Offset to start from.
-            with_metadata: If True, will return metadata for each result.
-
-        Returns:
-            List of bed file metadata.
-        """
-        _LOGGER.info(f"Looking for: {query}")
-
-        results = self.config.bivec_search_interface.query_search(
-            query, limit=limit, offset=offset
-        )
-        results_list = []
-        for result in results:
-            result_id = _bed_id_from_point_id(result["id"])
-            try:
-                if with_metadata:
-                    result_meta = self.get(result_id)
-                else:
-                    result_meta = None
-            except BEDFileNotFoundError as e:
-                _LOGGER.warning(
-                    f"Could not retrieve metadata for bed file: {result_id}. Error: {e}"
-                )
-                continue
-            results_list.append(
-                QdrantSearchResult(
-                    **{**result, "id": result_id},
-                    metadata=result_meta if with_metadata else None,
-                )
-            )
-
-        if with_metadata:
-            count = self.config.qdrant_client.get_collection(
-                collection_name=self.config.config.qdrant.file_collection
-            ).points_count
-        else:
-            count = 0
-        return BedListSearchResult(
-            count=count,
-            limit=limit,
-            offset=offset,
-            results=results_list,
-        )
 
     def bed_to_bed_search(
         self,
@@ -2191,8 +2118,12 @@ class BedAgentBedFile:
         """
         Reindex all bed files for semantic database.
 
+        Each batch of files is embedded with one call per model (the embedding
+        client splits it into requests the server accepts), then uploaded to
+        Qdrant and marked as indexed.
+
         Args:
-            batch: Number of files to upload in one batch.
+            batch: Number of files to embed and upload in one batch.
             purge: Resets indexed in database for all files to False.
 
         Returns:
@@ -2205,6 +2136,7 @@ class BedAgentBedFile:
             .join(BedMetadata, Bed.id == BedMetadata.id)
             .where(Bed.indexed.is_(False))
         )
+        collection = self.config.config.qdrant.hybrid_collection
 
         with Session(self._sa_engine) as session:
             if purge:
@@ -2214,93 +2146,73 @@ class BedAgentBedFile:
                 _LOGGER.info("Purged indexed files in the database successfully!")
 
             _LOGGER.info("Fetching data from the database ...")
-            results = session.scalars(statement)
-
+            results = list(session.scalars(statement))
             _LOGGER.info("Fetch data successfully!")
 
-            points = []
-            results = [result for result in results]
-
             with tqdm(total=len(results), position=0, leave=True) as pbar:
-                processed_number = 0
-                for result in results:
-                    text = (
+                for start in range(0, len(results), batch):
+                    chunk = results[start : start + batch]
+                    texts = [
                         f"biosample is {result.annotations.cell_line} / {result.annotations.cell_type} / "
                         f"{result.annotations.tissue} with target {result.annotations.target} "
                         f"assay {result.annotations.assay}."
                         f"File name {result.name} with summary {result.description}"
+                        for result in chunk
+                    ]
+                    dense_vectors = self.config.dense_encoder.embed(texts)
+                    sparse_vectors = (
+                        self.config.sparse_encoder.embed_sparse(texts)
+                        if self.config.sparse_encoder
+                        else None
                     )
 
-                    embeddings_list = list(self.config.dense_encoder.embed(text))
-
-                    if self.config.sparse_encoder:
-                        sparse_embeddings = self._embed_sparse(text)
-
-                        point_vectors = {
-                            "dense": list(embeddings_list[0]),
-                            "sparse": sparse_embeddings,
-                        }
-                    else:
-                        point_vectors = {
-                            "dense": list(embeddings_list[0]),
-                        }
-                    # result_list.append(
-                    data = VectorMetadata(
-                        id=result.id,
-                        name=result.name,
-                        description=result.description,
-                        genome_alias=result.genome_alias,
-                        genome_digest=result.genome_digest,
-                        cell_line=result.annotations.cell_line,
-                        cell_type=result.annotations.cell_type,
-                        tissue=result.annotations.tissue,
-                        target=result.annotations.target,
-                        treatment=result.annotations.treatment,
-                        assay=result.annotations.assay,
-                        species_name=result.annotations.species_name,
-                    )
-
-                    points.append(
-                        PointStruct(
+                    points = []
+                    for i, result in enumerate(chunk):
+                        point_vectors = {"dense": dense_vectors[i].tolist()}
+                        if sparse_vectors is not None:
+                            indices, values = sparse_vectors[i]
+                            point_vectors["sparse"] = models.SparseVector(
+                                indices=indices, values=values
+                            )
+                        data = VectorMetadata(
                             id=result.id,
-                            vector=point_vectors,
-                            payload=data.model_dump(),
+                            name=result.name,
+                            description=result.description,
+                            genome_alias=result.genome_alias,
+                            genome_digest=result.genome_digest,
+                            cell_line=result.annotations.cell_line,
+                            cell_type=result.annotations.cell_type,
+                            tissue=result.annotations.tissue,
+                            target=result.annotations.target,
+                            treatment=result.annotations.treatment,
+                            assay=result.annotations.assay,
+                            species_name=result.annotations.species_name,
                         )
+                        points.append(
+                            PointStruct(
+                                id=result.id,
+                                vector=point_vectors,
+                                payload=data.model_dump(),
+                            )
+                        )
+
+                    pbar.set_description("Uploading points to qdrant using batch...")
+                    operation_info = self.config.qdrant_client.upsert(
+                        collection_name=collection,
+                        points=points,
+                        # wait for the last batch only
+                        wait=start + batch >= len(results),
                     )
-                    processed_number += 1
-                    result.indexed = True
-
-                    if processed_number % batch == 0:
-                        pbar.set_description(
-                            "Uploading points to qdrant using batch..."
-                        )
-                        operation_info = self.config.qdrant_client.upsert(
-                            collection_name=self.config.config.qdrant.hybrid_collection,
-                            points=points,
-                            wait=False,
-                        )
-                        pbar.write("Uploaded batch to qdrant.")
-                        points = []
-                        _LOGGER.info(operation_info.status)
-                        assert (
-                            operation_info.status == "completed"
-                            or operation_info.status == "acknowledged"
-                        )
-                        session.commit()
-
-                    pbar.write(f"File: {result.id} successfully indexed.")
-                    pbar.update(1)
-
-            if points:
-                operation_info = self.config.qdrant_client.upsert(
-                    collection_name=self.config.config.qdrant.hybrid_collection,
-                    points=points,
-                )
-                assert (
-                    operation_info.status == "completed"
-                    or operation_info.status == "acknowledged"
-                )
-            session.commit()
+                    _LOGGER.info(operation_info.status)
+                    assert (
+                        operation_info.status == "completed"
+                        or operation_info.status == "acknowledged"
+                    )
+                    for result in chunk:
+                        result.indexed = True
+                    session.commit()
+                    pbar.write(f"Indexed {start + len(chunk)} of {len(results)} files.")
+                    pbar.update(len(chunk))
 
         return None
 
@@ -2314,8 +2226,8 @@ class BedAgentBedFile:
         with_metadata: bool = True,
     ) -> BedListSearchResult:
         """
-        Run semantic search for bed files using qdrant.
-        This is not bivec search, but usual qdrant search with sparse and dense embeddings.
+        Run semantic search for bed files using qdrant, with sparse and dense
+        embeddings.
 
         Args:
             query: Text query to search for.
@@ -2348,7 +2260,7 @@ class BedAgentBedFile:
 
         dense_query = self.config.dense_encoder.forward(query).tolist()
         if self.config.sparse_encoder:
-            sparse_embeddings = self._embed_sparse(query, query=True)
+            sparse_embeddings = self._embed_sparse(query)
 
             hybrid_query = [
                 # Dense retrieval: semantic understanding
