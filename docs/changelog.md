@@ -3,6 +3,10 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
+## [0.18.2] - 2026-12-22
+### Changed:
+- A RegionSet read from a file is sent to the embedding server as that file instead of being rewritten first, which saves about 3 seconds per million regions on BED search, UMAP placement and BED embedding. The server parses and sorts the file the same way, so the vectors do not change. A RegionSet built in memory is still written out in its own order.
+
 ## [0.18.1] - 2026-12-22
 ### Added:
 - `EmbeddingInputError`: an embedding server refused an input (400, 413 or 422), for example a BED file with a region too wide for the model, or the BED file was empty or unreadable. It carries the server's `status` (None when bbconf refused the input before sending it) and a `reason` that is safe to show users: the server's own explanation, never its address or a file path. Sending the input again will not help, so it is no longer an `EmbeddingServerError`.

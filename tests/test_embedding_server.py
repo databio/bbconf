@@ -157,19 +157,25 @@ def test_region_embed_file_and_region_set():
     assert request.url.params["pooling"] == "mean"
     assert "Authorization" not in request.headers
 
-    # a RegionSet is sent as the same regions, gzipped
+    # a RegionSet read from a file is sent as that file, unchanged
     server.forward(GRegionSet(BED_FILE))
+    with open(BED_FILE, "rb") as f:
+        assert seen[-1].content == f.read()
+
+    # a RegionSet built in memory is sent as the same regions, gzipped
+    server.forward(GRegionSet.from_regions(list(GRegionSet(BED_FILE))))
     sent = gzip.decompress(seen[-1].content).decode().splitlines()
     assert len(sent) == len(gzip.open(BED_FILE, "rt").read().splitlines())
 
 
 def test_region_set_is_sent_in_its_own_order(tmp_path):
-    # The server embeds regions in the order it gets them, and the local model
-    # embeds a RegionSet in its own (sorted) order. Sending that same order is
-    # what makes the remote vector equal the local one bit for bit.
+    # The local model embeds a RegionSet in its own order. A set built in memory
+    # has no file to send, so its regions are written out in that order, which
+    # is what makes the remote vector equal the local one bit for bit. (A set
+    # read from a file is sent as the file: the server parses it the same way.)
     path = tmp_path / "unsorted.bed"
     path.write_text("chr2\t100\t200\nchr1\t500\t600\nchr1\t100\t250\nchr10\t5\t9\n")
-    region_set = GRegionSet(str(path))
+    region_set = GRegionSet.from_regions(list(GRegionSet(str(path))))
     handler, seen = fake_region_server()
     use(regions=handler)
     RegionEmbeddingServer(REGION_MODEL, url="http://regions").forward(region_set)
