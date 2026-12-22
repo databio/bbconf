@@ -1,4 +1,4 @@
-# embedclient 1.3.0 (vendored). Do not edit this copy: edit the source and
+# embedclient 1.4.0 (vendored). Do not edit this copy: edit the source and
 # re-vendor with the source repo's scripts/vendor_embedclient.py.
 """The errors :class:`EmbedClient` raises. Every one is an :class:`EmbedError`."""
 

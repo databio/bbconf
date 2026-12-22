@@ -475,6 +475,27 @@ def test_config_blanks_are_unset():
     assert cfg.text_url is None and cfg.sparse_url is None and cfg.api_key is None
     assert cfg.region_url == "http://regions"
     assert ConfigEmbeddingServer().region_url is None
+    assert (
+        ConfigEmbeddingServer(text_max_input_length="$LIMIT").text_max_input_length
+        is None
+    )
+    assert (
+        ConfigEmbeddingServer(text_max_input_length="512").text_max_input_length == 512
+    )
+
+
+def test_text_limit_setting_accepts_a_model_with_another_limit():
+    handler, _ = fake_tei(max_input_length=512)
+    use(tei=handler)
+    cfg = object.__new__(BedBaseConfig)
+    cfg._config = SimpleNamespace(path=SimpleNamespace(text2vec=TEXT_MODEL))
+    cfg._servers = ConfigEmbeddingServer(text_url="http://tei", api_key="k")
+    with pytest.raises(EmbeddingServerError, match="512"):
+        cfg._init_dense_encoder()
+    cfg._servers = ConfigEmbeddingServer(
+        text_url="http://tei", api_key="k", text_max_input_length=512
+    )
+    assert cfg._init_dense_encoder().embed("a")[0].shape == (4,)
 
 
 def test_remote_mode_imports_no_model_libraries():

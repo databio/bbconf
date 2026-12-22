@@ -88,8 +88,9 @@ all instances, with at most 4 connections.
   `query_timeout` in all (httpx times the connect and each read separately, so a
   slow connect followed by a slow answer can run a few seconds over). `embed_bed(query=True)`, for a BED file a user is waiting on, gives that
   first check only `query_timeout`; the file itself still gets `timeout`.
-- Remembers a rejected key (401/403) and a wrong route (404): later calls raise at
-  once, without a request, until the process restarts or `reset_connections()`.
+- Remembers a rejected key (401/403) and a wrong route (404) for a minute: calls in
+  that minute raise at once, without a request; the first call after it asks the
+  server again, so a proxy's passing 404 or 403 during a redeploy heals by itself.
 - `check()` refuses a server that serves another model, another vector size
   (`expected_dim`), a dtype other than float32, or a dense model that truncates
   at another length than `max_input_length` (`None` skips that check); a region
@@ -104,6 +105,7 @@ that reproduce an existing setup exactly (unset means the library's own default)
 and for sparse models `local_engine="fastembed"` (default) or
 `"sentence-transformers"` (then `model` is the full repository name). The two
 sparse engines do not give identical vectors; pick the one your index was built with.
+A region model's `embed_bed` also takes a gtars `RegionSet` here, embedded as it is.
 
 ## Errors
 
@@ -111,7 +113,7 @@ All derive from `EmbedError`.
 
 | Class | When | What to do |
 |---|---|---|
-| `EmbedConfigError` | No URL or key, a rejected key (401/403), a wrong model route (404). Remembered. | Fix the configuration; do not retry. |
+| `EmbedConfigError` | No URL or key, a rejected key (401/403), a wrong model route (404). Remembered for a minute. | Fix the configuration; do not retry. |
 | `EmbedModelMismatch` (is an `EmbedConfigError`) | `check()` or the first embed found another model, vector size, dtype or truncation. | Fix the configuration or the index; do not retry. |
 | `EmbedInputError` | The server refused this input (400, 413, 422), or the BED file is empty or unreadable. `.status` is the HTTP status (None when the client refused it before sending); `.reason` is the server's own explanation, or a short one of the client's. | Skip or fix that input; never requeue it forever. Show users `.reason`. |
 | `EmbedUnavailable` | Server down, timed out, busy, rate limited past the budget, or a broken answer. `.retry_after` is set when the server said. | Retry later, or degrade. |
@@ -146,6 +148,11 @@ test, point the client at a fake with `httpx.MockTransport`: set
 
 ## Versions
 
+- 1.4.0: a remembered 401/403/404 is forgotten after a minute, not kept until
+  restart. Local `embed_bed` takes a gtars `RegionSet`, keeps the region vectors in
+  one numpy array (about 400 bytes a region, not 3 KB) and returns numpy's float32
+  mean, what geniml's BED2Vec returns. Local `embed_bed` reads gzipped bytes (it
+  failed on them). Code written for 1.3.0 works unchanged.
 - 1.3.0: `EmbedInputError.status` and `.reason`. `embed_sparse_query()`.
   `embed_bed(query=True)`. The first check of a server runs inside the calling
   request's budget, so a query takes about `query_timeout` even when the server

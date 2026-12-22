@@ -82,13 +82,18 @@ class ConfigEmbeddingServer(BaseModel):
     sparse_url: str | None = None  # TEI server for path.sparse_model
     region_url: str | None = None  # region embedding API server for path.region2vec
     api_key: str | None = None
+    # The token limit text_url's /info must report, so remote vectors match the
+    # ones path.text2vec makes in-process. Unset: 256, all-MiniLM-L6-v2's limit.
+    text_max_input_length: int | None = None
 
     model_config = ConfigDict(extra="forbid")
 
-    @field_validator("*")
+    @field_validator("*", mode="before")
     def unset_blank(cls, value):
         # yacman leaves unset env vars as literal "$VAR"
-        if not value or value.startswith("$"):
+        if value is None or (
+            isinstance(value, str) and (not value or value.startswith("$"))
+        ):
             return None
         return value
 

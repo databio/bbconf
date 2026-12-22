@@ -24,7 +24,6 @@ from bbconf._vendor.embedclient import (
     EmbedError,
     EmbedInputError,
     EmbedModelMismatch,
-    _local,
 )
 from bbconf.const import PKG_NAME
 from bbconf.exceptions import (
@@ -206,11 +205,9 @@ class RegionEmbeddingServer(_Embedder):
         """
         try:
             if not self.remote:
-                # Call the model directly: the client's per-region Python lists
-                # take about 3 KB a region, 3 GB for a BED file of 1M regions.
-                regions = query if isinstance(query, GRegionSet) else GRegionSet(query)
-                model = _local.load("region", self.model)
-                return np.mean(model.encode(regions), axis=0)
+                # the model in this process takes the RegionSet as it is
+                vector = self.client.embed_bed(query, pooling="mean")
+                return np.asarray(vector, dtype=np.float32)
             path = _file_of(query) if isinstance(query, GRegionSet) else query
             if path is not None:
                 vector = self.client.embed_bed(path, pooling="mean", query=True)
