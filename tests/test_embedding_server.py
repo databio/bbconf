@@ -396,7 +396,9 @@ def test_server_problem_does_not_stop_startup(handler, reason, caplog):
     )
     cfg._config = SimpleNamespace(
         path=SimpleNamespace(text2vec=TEXT_MODEL, region2vec=REGION_MODEL),
-        qdrant=SimpleNamespace(hybrid_collection="h", file_collection="bedbase"),
+        qdrant=SimpleNamespace(
+            hybrid_collection="h", text_collection=None, file_collection="bedbase"
+        ),
     )
     cfg.qdrant_client = SimpleNamespace(
         get_collection=lambda collection_name: collection
@@ -439,7 +441,9 @@ def test_qdrant_dim_mismatch_raises():
         get_collection=lambda collection_name: collection
     )
     cfg._config = SimpleNamespace(
-        qdrant=SimpleNamespace(hybrid_collection="h", file_collection="bedbase")
+        qdrant=SimpleNamespace(
+            hybrid_collection="h", text_collection=None, file_collection="bedbase"
+        )
     )
     with pytest.raises(EmbeddingServerError, match="3-d .* 100-d"):
         cfg._check_server_dims()

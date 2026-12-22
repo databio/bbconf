@@ -1329,6 +1329,86 @@ class BedAgentBedFile:
         indices, values = self.config.sparse_encoder.forward_sparse(query)
         return models.SparseVector(indices=indices, values=values)
 
+    def _get_umap_file(self, bed_file: str | GRegionSet) -> np.ndarray:
+        """
+        Create UMAP for bed file. Needs path.umap_model (off by default).
+
+        Args:
+            bed_file: Bed file path or region set.
+        """
+
+        if self.config.umap_encoder is None:
+            raise BedBaseConfError(
+                "UMAP model is not initialized. Set path.umap_model to turn it on."
+            )
+
+        bed_embedding = self._embed_file(bed_file)
+        bed_umap = self.config.umap_encoder.transform(bed_embedding)
+        return bed_umap
+
+    def text_to_bed_search(
+        self,
+        query: str,
+        limit: int = 10,
+        offset: int = 0,
+        with_metadata: bool = True,
+    ) -> BedListSearchResult:
+        """
+        Search for bed files by text query with bi-vector search. It is off
+        unless qdrant.text_collection is set; BEDbase's text search is
+        hybrid_search.
+
+        Args:
+            query: Text query.
+            limit: Number of results to return.
+            offset: Offset to start from.
+            with_metadata: If True, will return metadata for each result.
+
+        Returns:
+            List of bed file metadata.
+        """
+        if self.config.bivec_search_interface is None:
+            raise BedBaseConfError(
+                "Bi-vector search is off. Set qdrant.text_collection to turn it on."
+            )
+        _LOGGER.info(f"Looking for: {query}")
+
+        results = self.config.bivec_search_interface.query_search(
+            query, limit=limit, offset=offset
+        )
+        results_list = []
+        for result in results:
+            result_id = _bed_id_from_point_id(result["id"])
+            try:
+                if with_metadata:
+                    result_meta = self.get(result_id)
+                else:
+                    result_meta = None
+            except BEDFileNotFoundError as e:
+                _LOGGER.warning(
+                    f"Could not retrieve metadata for bed file: {result_id}. Error: {e}"
+                )
+                continue
+            results_list.append(
+                QdrantSearchResult(
+                    **{**result, "id": result_id},
+                    metadata=result_meta if with_metadata else None,
+                )
+            )
+
+        if with_metadata:
+            count = self.config.qdrant_client.get_collection(
+                collection_name=self.config.config.qdrant.file_collection
+            ).points_count
+        else:
+            count = 0
+        return BedListSearchResult(
+            count=count,
+            limit=limit,
+            offset=offset,
+            results=results_list,
+        )
+
     def bed_to_bed_search(
         self,
         region_set: GRegionSet,

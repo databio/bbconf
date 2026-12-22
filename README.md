@@ -16,7 +16,7 @@
 
 - Reading and validating YAML configuration files
 - Setting up and managing connections to PostgreSQL, Qdrant, S3, and PEPHub
-- Loading ML models (Region2Vec, text embedders, sparse encoders) used for BED file search
+- Loading ML models (Region2Vec, text embedders, sparse encoders, and optionally UMAP) used for BED file search
 - Providing high-level Python interfaces for querying and managing BED files and BED sets
 - Exposing a unified `BedBaseAgent` object that all downstream tools use to interact with the platform
 
@@ -40,6 +40,11 @@ pip install git+https://github.com/databio/bbconf.git
 ```
 
 `pip install bbconf` does not include the search models. Add the `local` extra to load them in-process (`pip install "bbconf[local]"`), or use embedding servers (below).
+
+Two research features are off unless the config turns them on:
+
+- Bi-vector text search (`bed.text_to_bed_search()`): set `qdrant.text_collection` to the Qdrant collection of text vectors.
+- UMAP projection (`bed._get_umap_file()`): set `path.umap_model` to a model's path or URL, and install the `umap` extra (`pip install "bbconf[umap]"`).
 
 
 ## Quick start

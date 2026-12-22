@@ -53,6 +53,8 @@ class ConfigQdrant(BaseModel):
     port: int = DEFAULT_QDRANT_PORT
     api_key: str | None = None
     file_collection: str = DEFAULT_QDRANT_FILE_COLLECTION_NAME
+    # bi-vector text search; unset turns it off
+    text_collection: str | None = None
     hybrid_collection: str | None = DEFAULT_QDRANT_HYBRID_COLLECTION_NAME
 
 
@@ -66,6 +68,9 @@ class ConfigPath(BaseModel):
     # vec2vec: str = DEFAULT_VEC2VEC_MODEL
     text2vec: str = DEFAULT_TEXT2VEC_MODEL
     sparse_model: str = DEFAULT_SPARSE_MODEL
+    # path or URL of a pre-trained UMAP model; unset turns UMAP off. Needs the
+    # `umap` extra.
+    umap_model: str | None = None
 
 
 class ConfigEmbeddingServer(BaseModel):
