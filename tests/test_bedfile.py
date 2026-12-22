@@ -1,5 +1,6 @@
 import hashlib
 import os
+import sys
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,6 +15,7 @@ from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 from bbconf.const import DEFAULT_LICENSE
 from bbconf.db_utils import Bed, BedMetadata, Files
 from bbconf.exceptions import (
+    BedBaseConfError,
     BedFIleExistsError,
     BEDFileNotFoundError,
     QdrantInstanceNotInitializedError,
@@ -328,6 +330,8 @@ def _ml_unavailable() -> bool:
 
 
 ML_UNAVAILABLE = _ml_unavailable()
+QDRANT_TEXT_COLLECTION = "bed_text_test"
+QDRANT_TEXT_POINT_ID = "00000000-0000-0000-0000-000000000001"
 
 
 @pytest.fixture()
@@ -350,6 +354,38 @@ def qdrant_bed_point(bbagent_obj):
     )
 
 
+@pytest.fixture()
+def bivec_on(bbagent_obj, monkeypatch):
+    """Turn bi-vector search on, the way qdrant.text_collection does at startup.
+
+    The one text vector is the real dense embedding of a metadata phrase, and its
+    payload points at BED_TEST_ID, so a bi-vector text search can find the BED.
+    """
+    config = bbagent_obj.config
+    monkeypatch.setattr(config.config.qdrant, "text_collection", QDRANT_TEXT_COLLECTION)
+    text_backend = config._init_qdrant_text_backend(
+        qdrant_cl=config.qdrant_client, dimensions=config._text_dim()
+    )
+    monkeypatch.setattr(config, "_qdrant_text_backend", text_backend)
+    monkeypatch.setattr(
+        config,
+        "bivec_search_interface",
+        config._init_bivec_interface(
+            qdrant_file_backend=config.qdrant_file_backend,
+            qdrant_text_backend=text_backend,
+            text_encoder=config.dense_encoder,
+        ),
+    )
+    text_vec = config.dense_encoder.embed(["CTCF ChIP-seq in K562"])[0]
+    text_backend.load(
+        ids=[QDRANT_TEXT_POINT_ID],
+        vectors=np.array([text_vec]),
+        payloads=[{"matched_files": [BED_TEST_ID]}],
+    )
+    yield
+    config.qdrant_client.delete_collection(QDRANT_TEXT_COLLECTION)
+
+
 def _file_points_count(bbagent_obj) -> int:
     return bbagent_obj.config.qdrant_client.count(
         collection_name=bbagent_obj.config.config.qdrant.file_collection,
@@ -359,6 +395,16 @@ def _file_points_count(bbagent_obj) -> int:
 
 @pytest.mark.skipif(ML_UNAVAILABLE, reason="ML models or Qdrant server unavailable")
 class TestVectorSearch:
+    def test_text_to_bed_search(self, bbagent_obj, qdrant_bed_point, bivec_on):
+        with ContextManagerDBTesting(config=bbagent_obj.config, add_data=True):
+            return_result = bbagent_obj.bed.text_to_bed_search("CTCF ChIP-seq")
+
+            assert return_result.count == 1
+            assert len(return_result.results) == 1
+            # Qdrant returns dashed UUIDs; search results use the plain BED id.
+            assert return_result.results[0].id == BED_TEST_ID
+            assert return_result.results[0].metadata.id == BED_TEST_ID
+
     def test_bed_to_bed_search(self, bbagent_obj, qdrant_bed_point):
         if bbagent_obj.config.b2b_search_interface is None:
             pytest.skip("Region2vec model unavailable")
@@ -486,7 +532,26 @@ def test_qdrant_off_raises_not_initialized(method):
 def test_config_without_ml_defines_qdrant_attrs():
     config = BedBaseConfig(CONFIG_PATH, init_ml=False)
     assert config.qdrant_file_backend is None
+    assert config._qdrant_text_backend is None
     assert config.dense_encoder is None
+
+
+@pytest.mark.skipif(SERVICE_UNAVAILABLE, reason="Database is not available")
+def test_bivec_and_umap_are_off_unless_configured(bbagent_obj):
+    """
+    The test config sets neither qdrant.text_collection nor path.umap_model, so
+    startup opens no text collection, builds no bi-vector search, loads no UMAP
+    model and never imports umap.
+    """
+    config = bbagent_obj.config
+    assert config.config.qdrant.text_collection is None
+    assert config.config.path.umap_model is None
+    assert config._qdrant_text_backend is None
+    assert config.bivec_search_interface is None
+    assert config.umap_encoder is None
+    assert "umap" not in sys.modules
+    with pytest.raises(BedBaseConfError, match="text_collection"):
+        bbagent_obj.bed.text_to_bed_search("liver")
 
 
 @pytest.mark.skipif(SERVICE_UNAVAILABLE, reason="Database is not available")

@@ -1,8 +1,10 @@
+from __future__ import annotations
+
 import logging
 import os
 import warnings
 from pathlib import Path
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
 import boto3
 import qdrant_client
@@ -36,6 +38,11 @@ from bbconf.models.base_models import FileModel
 from bbconf.models.bed_models import BedFiles, BedPlots
 from bbconf.models.bedset_models import BedSetPlots
 from bbconf.models.drs_models import AccessMethod, AccessURL
+
+if TYPE_CHECKING:
+    # Both are imported only when configured: umap takes ~160 MB of memory
+    from geniml.search.interfaces import BiVectorSearchInterface
+    from umap import UMAP
 
 _LOGGER = logging.getLogger(PKG_NAME)
 
@@ -71,6 +78,8 @@ class BedBaseConfig:
         if init_ml:
             self.dense_encoder: TextEmbeddingServer = self._init_dense_encoder()
             self.sparse_encoder: TextEmbeddingServer | None = self._init_sparce_model()
+            # off unless path.umap_model is set
+            self.umap_encoder: UMAP | None = self._init_umap_model()
             self.r2v_encoder: RegionEmbeddingServer | None = self._init_r2v_encoder()
             self._check_server_dims()
             text_dim = self._text_dim()
@@ -88,15 +97,33 @@ class BedBaseConfig:
                 qdrant_file_backend=self.qdrant_file_backend,
                 region_encoder=self.r2v_encoder,
             )
+
+            # bi-vector text search: off unless qdrant.text_collection is set
+            self._qdrant_text_backend: QdrantBackend | None = (
+                self._init_qdrant_text_backend(
+                    qdrant_cl=self.qdrant_client,
+                    dimensions=text_dim,
+                )
+            )
+            self.bivec_search_interface: BiVectorSearchInterface | None = (
+                self._init_bivec_interface(
+                    qdrant_file_backend=self.qdrant_file_backend,
+                    qdrant_text_backend=self._qdrant_text_backend,
+                    text_encoder=self.dense_encoder,
+                )
+            )
         else:
             _LOGGER.info(
                 "Skipping initialization of ML models, init_ml parameter set to False."
             )
             self.dense_encoder = None
             self.sparse_encoder = None
+            self.umap_encoder = None
             self.r2v_encoder = None
             self.qdrant_file_backend = None
+            self._qdrant_text_backend = None
             self.b2b_search_interface = None
+            self.bivec_search_interface = None
 
         self._boto3_client = self._init_boto3_client()
 
@@ -241,6 +268,41 @@ class BedBaseConfig:
             _LOGGER.error(f"Unable to create Qdrant collection: {e}")
             return None
 
+    def _init_qdrant_text_backend(
+        self, qdrant_cl: QdrantClient, dimensions: int | None
+    ) -> QdrantBackend | None:
+        """
+        Create the Qdrant backend for the text vectors of bi-vector search.
+
+        Args:
+            qdrant_cl: QdrantClient object.
+            dimensions: Size of the text embedding vectors.
+
+        Returns:
+            QdrantBackend, or None if qdrant.text_collection is not set.
+        """
+        collection = self.config.qdrant.text_collection
+        if not collection:
+            return None
+
+        _LOGGER.info("Initializing qdrant bivec text backend...")
+
+        if not isinstance(qdrant_cl, QdrantClient):
+            _LOGGER.error(
+                "Unable to create Qdrant bivec text collection, qdrant client is None."
+            )
+            return None
+
+        try:
+            return QdrantBackend(
+                qdrant_client=qdrant_cl,
+                dim=dimensions,
+                collection=collection,
+            )
+        except Exception as e:
+            _LOGGER.error(f"Unable to create Qdrant collection: {e}")
+            return None
+
     def _init_qdrant_hybrid(
         self, qdrant_cl: QdrantClient, dimensions: int | None
     ) -> None:
@@ -314,6 +376,41 @@ class BedBaseConfig:
                 UserWarning,
             )
             return None
+
+    def _init_bivec_interface(
+        self,
+        qdrant_file_backend: QdrantBackend | None,
+        qdrant_text_backend: QdrantBackend | None,
+        text_encoder: TextEmbeddingServer,
+    ) -> BiVectorSearchInterface | None:
+        """
+        Create the bi-vector search interface: a text query finds text vectors,
+        whose payloads name BED files.
+
+        Args:
+            qdrant_file_backend: QdrantBackend for file vectors.
+            qdrant_text_backend: QdrantBackend for text vectors; None turns
+                bi-vector search off.
+            text_encoder: Text model or server for encoding text queries.
+
+        Returns:
+            BiVectorSearchInterface, or None if bi-vector search is off.
+        """
+        if qdrant_text_backend is None or qdrant_file_backend is None:
+            return None
+
+        from geniml.search.backends import BiVectorBackend
+        from geniml.search.interfaces import BiVectorSearchInterface
+
+        _LOGGER.info("Initializing BiVectorBackend...")
+        search_backend = BiVectorBackend(
+            metadata_backend=qdrant_text_backend, bed_backend=qdrant_file_backend
+        )
+        _LOGGER.info("Initializing BiVectorSearchInterface...")
+        return BiVectorSearchInterface(
+            backend=search_backend,
+            query2vec=text_encoder,
+        )
 
     def _init_b2b_search_interface(
         self,
@@ -447,9 +544,10 @@ class BedBaseConfig:
         qdrant = self.config.qdrant
         for server, collection, vector in (
             (self.dense_encoder, qdrant.hybrid_collection, "dense"),
+            (self.dense_encoder, qdrant.text_collection, None),
             (self.r2v_encoder, qdrant.file_collection, None),
         ):
-            if server is None or not server.remote:
+            if server is None or not server.remote or not collection:
                 continue
             size = self._collection_dim(collection, vector)
             if server.dim and size and server.dim != size:
@@ -457,6 +555,55 @@ class BedBaseConfig:
                     f"{server.label} server at {server.url} returns {server.dim}-d "
                     f"vectors, but Qdrant collection '{collection}' holds {size}-d"
                 )
+
+    def _init_umap_model(self) -> UMAP | None:
+        """
+        Load the UMAP model from path.umap_model (a path or URL), if it is set.
+        It needs the `umap` extra.
+        """
+
+        model_path = self.config.path.umap_model
+        if not model_path:
+            return None
+
+        try:
+            import joblib
+            from umap import UMAP
+        except ImportError as e:
+            raise BedBaseConfError(
+                f"path.umap_model is set, but umap is not installed ({e}). "
+                'Install it with: pip install "bbconf[umap]"'
+            ) from e
+
+        umap_model = None
+        if model_path.startswith(("http://", "https://")):
+            import io
+
+            import requests
+
+            try:
+                response = requests.get(model_path)
+                response.raise_for_status()
+                buffer = io.BytesIO(response.content)
+                umap_model = joblib.load(buffer)
+                _LOGGER.info(f"UMAP model loaded from URL: {model_path}")
+            except requests.RequestException as e:
+                _LOGGER.error(f"Error downloading UMAP model from URL: {e}")
+                return None
+        else:
+            try:
+                with open(model_path, "rb") as file:
+                    umap_model = joblib.load(file)
+                _LOGGER.info(f"UMAP model loaded from local path: {model_path}")
+            except FileNotFoundError as e:
+                _LOGGER.error(f"Error loading UMAP model from local path: {e}")
+                return None
+
+        if not isinstance(umap_model, UMAP):
+            _LOGGER.error(f"Loaded object is not a UMAP instance: {type(umap_model)}")
+            return None
+        umap_model.random_state = 42
+        return umap_model
 
     def _init_boto3_client(
         self,

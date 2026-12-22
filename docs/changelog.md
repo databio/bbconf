@@ -13,12 +13,9 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - The vendored embedding client is embedclient 1.4.0 (was 1.3.0).
 - `bed.reindex_hybrid_search()` embeds each batch of files with one call per model instead of one call per file, so a reindex through embedding servers sends one request per 64 files (or the server's batch limit) instead of one per file. The points it writes are the same. With the in-process sparse model, a value can differ in the sixth decimal place, because texts in one batch are padded to the same length.
 - **Breaking:** `TextEmbeddingServer.embed_sparse()` takes a text or a list of texts and returns a list of `(indices, values)` pairs, like `embed()`. The new `forward_sparse()` embeds one search query, like `forward()`.
+- **Breaking:** bi-vector text search is off unless `qdrant.text_collection` is set. That setting now defaults to unset (it was `bed_text`), so bbconf no longer opens the `bed_text` collection at startup, and `bed.text_to_bed_search()` raises `BedBaseConfError` until it is set. geniml's bi-vector classes are imported only then. BEDbase's text search is `bed.hybrid_search()`.
+- **Breaking:** UMAP models need the new `umap` extra (`pip install "bbconf[umap]"`); `umap-learn` and `pynndescent` are no longer core dependencies. Setting `path.umap_model` without the extra stops startup with a message that names it. Without `path.umap_model`, UMAP stays off and umap is never imported, as before.
 - `tqdm` is now a declared dependency. It used to come with `umap-learn`.
-
-### Removed:
-- **Breaking:** UMAP models: `path.umap_model`, `BedBaseConfig.umap_encoder` and `bed._get_umap_file()`. bedhost places files on the map without a model now. bbconf no longer depends on `umap-learn` or `pynndescent`.
-- **Breaking:** bi-vector text search: `bed.text_to_bed_search()`, `BedBaseConfig.bivec_search_interface` and the `qdrant.text_collection` setting. bbconf no longer opens the `bed_text` collection at startup. Text search is `bed.hybrid_search()`.
-- A config that still sets `path.umap_model` or `qdrant.text_collection` loads as before; the setting is ignored.
 
 ## [0.18.2] - 2026-12-22
 ### Changed:
