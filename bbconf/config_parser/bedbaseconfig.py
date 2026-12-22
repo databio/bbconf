@@ -462,10 +462,12 @@ class BedBaseConfig:
             _LOGGER.info(
                 f"Initializing dense encoder... Model used: {self.config.path.text2vec}"
             )
+        limit = self._servers.text_max_input_length
         server = TextEmbeddingServer(
             self.config.path.text2vec,
             url=self._servers.text_url,
             api_key=self._servers.api_key,
+            **({} if limit is None else {"max_input_length": limit}),
         )
         server.check()
         return server

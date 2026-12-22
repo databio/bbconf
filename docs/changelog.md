@@ -3,6 +3,15 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
+## [0.18.3] - 2026-12-22
+### Added:
+- `embedding_server.text_max_input_length`: the token limit the text server must report, for a `path.text2vec` model whose limit is not all-MiniLM-L6-v2's 256.
+
+### Changed:
+- A missing model (404) or rejected key (401, 403) from an embedding server is remembered for a minute instead of until restart, so a server that answered that way for a moment (for example during a redeploy) works again without restarting bbconf.
+- The in-process region model is called through the vendored client like the servers are, and keeps region vectors in one numpy array. Its vectors are unchanged.
+- The vendored embedding client is embedclient 1.4.0 (was 1.3.0).
+
 ## [0.18.2] - 2026-12-22
 ### Changed:
 - A RegionSet read from a file is sent to the embedding server as that file instead of being rewritten first, which saves about 3 seconds per million regions on BED search, UMAP placement and BED embedding. The server parses and sorts the file the same way, so the vectors do not change. A RegionSet built in memory is still written out in its own order.

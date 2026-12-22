@@ -1,4 +1,4 @@
-# embedclient 1.3.0 (vendored). Do not edit this copy: edit the source and
+# embedclient 1.4.0 (vendored). Do not edit this copy: edit the source and
 # re-vendor with the source repo's scripts/vendor_embedclient.py.
 """``EmbedClient``: one class for dense, sparse and region embeddings."""
 
@@ -41,6 +41,8 @@ _MAX_ATTEMPTS = 8
 _DEFAULT_WAIT_S = 1.0
 _MIN_WAIT_S = 0.5
 _PROBE_TEXT = "embedclient probe"
+#: How long a remembered 401/403/404 stands before the next call asks again.
+_FORGET_FATAL_S = 60.0
 
 # Test seams: the clock, the sleep, and a transport every shared client uses.
 _sleep = time.sleep
@@ -76,8 +78,10 @@ class _Connection:
     http: httpx.Client
     pid: int
     has_key: bool
-    #: Set by 401/403/404: every later call raises it, sending nothing.
+    #: Set by 401/403/404: every call in the next ``_FORGET_FATAL_S`` raises it,
+    #: sending nothing; the first call after that asks the server again.
     fatal: EmbedConfigError | None = None
+    fatal_at: float = 0.0
     #: The server's ``/info`` body, once read.
     info: dict | None = None
     #: Vector size of the first vector this server returned.
@@ -123,7 +127,8 @@ def _connection(url: str, api_key: str | None) -> _Connection:
         if (
             conn is not None
         ):  # a forked child must not share sockets; what was learned holds
-            fresh.fatal, fresh.info, fresh.dim = conn.fatal, conn.info, conn.dim
+            fresh.fatal, fresh.fatal_at = conn.fatal, conn.fatal_at
+            fresh.info, fresh.dim = conn.info, conn.dim
         _CONNECTIONS[(url, api_key)] = fresh
         return fresh
 
@@ -224,8 +229,8 @@ class EmbedClient:
     ``embed_bed(query=True)``. The first call to a server reads its ``/info``
     inside that call's budget. One HTTP client per process and
     ``(base_url, api_key)`` is shared by all instances. A rejected key or a
-    wrong route is remembered: later calls raise at once without sending
-    anything.
+    wrong route is remembered for a minute: calls in that minute raise at once
+    without sending anything, and the first one after it asks again.
 
     Local mode only: ``local_engine`` (sparse: ``"fastembed"``, the default, or
     ``"sentence-transformers"``, whose ``model`` is the full repo name),
@@ -455,12 +460,13 @@ class EmbedClient:
 
     def embed_bed(
         self,
-        bed: bytes | str | os.PathLike,
+        bed: bytes | str | os.PathLike | Any,
         *,
         pooling: str = "mean",
         query: bool = False,
     ) -> list[float] | list[list[float]]:
-        """The vector of one BED file, given as ``bytes`` (plain or gzip) or a path.
+        """The vector of one BED file, given as ``bytes`` (plain or gzip) or a path;
+        in local mode also a gtars ``RegionSet``.
 
         ``pooling="mean"`` returns one vector for the whole set; ``"none"``
         returns one per region, sorted by chromosome and start.
@@ -474,6 +480,13 @@ class EmbedClient:
         self._need("region", "embed_bed")
         if pooling not in ("mean", "none"):
             raise EmbedInputError(f"pooling must be 'mean' or 'none', got {pooling!r}")
+        if not isinstance(bed, (bytes, bytearray, memoryview, str, os.PathLike)):
+            # a gtars RegionSet: local mode embeds it as it is
+            if self.mode == "local":
+                return _local.embed_bed(self.model, bed, pooling, self._local_opts)
+            raise EmbedInputError(
+                "a RegionSet is embedded in local mode only; send its BED file"
+            )
         if isinstance(bed, (bytes, bytearray, memoryview)):
             data = bytes(bed)
         else:
@@ -489,7 +502,7 @@ class EmbedClient:
         if not data:
             raise EmbedInputError("the BED file is empty")
         if self.mode == "local":
-            return _local.embed_bed(self.model, data, pooling)
+            return _local.embed_bed(self.model, data, pooling, self._local_opts)
         conn = self._conn()
         start = _monotonic()
         self._ensure_checked(
@@ -616,13 +629,18 @@ class EmbedClient:
 
     @staticmethod
     def _raise_fatal(conn: _Connection) -> None:
-        if conn.fatal is not None:
-            # A fresh instance, so one remembered error does not grow a traceback forever.
-            raise type(conn.fatal)(*conn.fatal.args)
+        if conn.fatal is None:
+            return
+        if _monotonic() - conn.fatal_at >= _FORGET_FATAL_S:
+            # A proxy's 404 or 403 during a redeploy passes: ask again.
+            conn.fatal = None
+            return
+        # A fresh instance, so one remembered error does not grow a traceback forever.
+        raise type(conn.fatal)(*conn.fatal.args)
 
     @staticmethod
     def _remember(conn: _Connection, error: EmbedConfigError) -> EmbedConfigError:
-        conn.fatal = error
+        conn.fatal, conn.fatal_at = error, _monotonic()
         return error
 
     def _ensure_checked(self, conn: _Connection, deadline: float) -> None:
