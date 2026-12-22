@@ -3,8 +3,14 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
-## [0.19.0] - unreleased
+## [0.19.0] - 2026-12-22
+### Added:
+- `embedding_server.text_max_input_length`: the token limit the text server must report, for a `path.text2vec` model whose limit is not all-MiniLM-L6-v2's 256.
+
 ### Changed:
+- A missing model (404) or rejected key (401, 403) from an embedding server is remembered for a minute instead of until restart, so a server that answered that way for a moment (for example during a redeploy) works again without restarting bbconf.
+- The in-process region model is called through the vendored client like the servers are, and keeps region vectors in one numpy array. Its vectors are unchanged.
+- The vendored embedding client is embedclient 1.4.0 (was 1.3.0).
 - `bed.reindex_hybrid_search()` embeds each batch of files with one call per model instead of one call per file, so a reindex through embedding servers sends one request per 64 files (or the server's batch limit) instead of one per file. The points it writes are the same. With the in-process sparse model, a value can differ in the sixth decimal place, because texts in one batch are padded to the same length.
 - **Breaking:** `TextEmbeddingServer.embed_sparse()` takes a text or a list of texts and returns a list of `(indices, values)` pairs, like `embed()`. The new `forward_sparse()` embeds one search query, like `forward()`.
 - `tqdm` is now a declared dependency. It used to come with `umap-learn`.
@@ -13,15 +19,6 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Breaking:** UMAP models: `path.umap_model`, `BedBaseConfig.umap_encoder` and `bed._get_umap_file()`. bedhost places files on the map without a model now. bbconf no longer depends on `umap-learn` or `pynndescent`.
 - **Breaking:** bi-vector text search: `bed.text_to_bed_search()`, `BedBaseConfig.bivec_search_interface` and the `qdrant.text_collection` setting. bbconf no longer opens the `bed_text` collection at startup. Text search is `bed.hybrid_search()`.
 - A config that still sets `path.umap_model` or `qdrant.text_collection` loads as before; the setting is ignored.
-
-## [0.18.3] - 2026-12-22
-### Added:
-- `embedding_server.text_max_input_length`: the token limit the text server must report, for a `path.text2vec` model whose limit is not all-MiniLM-L6-v2's 256.
-
-### Changed:
-- A missing model (404) or rejected key (401, 403) from an embedding server is remembered for a minute instead of until restart, so a server that answered that way for a moment (for example during a redeploy) works again without restarting bbconf.
-- The in-process region model is called through the vendored client like the servers are, and keeps region vectors in one numpy array. Its vectors are unchanged.
-- The vendored embedding client is embedclient 1.4.0 (was 1.3.0).
 
 ## [0.18.2] - 2026-12-22
 ### Changed:
