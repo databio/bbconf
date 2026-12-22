@@ -1,6 +1,6 @@
 [project]
 name = "bbconf"
-version = "0.18.0"
+version = "0.18.1"
 description = "Configuration and data management tool for BEDbase"
 readme = "README.md"
 license = "BSD-2-Clause"
@@ -69,7 +69,7 @@ test = [
     "smokeshow",
 ]
 dev = [
-    "ruff",
+    "ruff==0.17.1",
 ]
 
 [tool.pytest.ini_options]

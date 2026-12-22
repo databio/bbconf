@@ -1,4 +1,4 @@
-# embedclient 1.2.0 (vendored). Do not edit this copy: edit the source and
+# embedclient 1.3.0 (vendored). Do not edit this copy: edit the source and
 # re-vendor with the source repo's scripts/vendor_embedclient.py.
 """Local mode: run the model in this process. Heavy imports happen only here, lazily."""
 
@@ -144,7 +144,12 @@ def embed_bed(model: str, data: bytes, pooling: str) -> Any:
         try:
             regions = RegionSet(path)
         except Exception as e:  # gtars raises RuntimeError
-            raise EmbedInputError(f"could not parse the BED file: {e}") from e
+            text = str(e)
+            if "0 regions found" in text:  # gtars names the temporary file here
+                raise EmbedInputError("the BED file holds no regions") from e
+            raise EmbedInputError(
+                f"could not parse the BED file: {text.replace(path, 'the file')}"
+            ) from e
         vectors = [[float(x) for x in v] for v in m.encode(regions)]
     if not vectors:
         raise EmbedInputError("the BED file holds no regions")
