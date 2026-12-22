@@ -121,6 +121,24 @@ class BedSetTrackHubLimitError(BedBaseConfError):
 
 class EmbeddingServerError(BedBaseConfError):
     """
-    Error type for embedding server problems (unreachable, error response, wrong model)"""
+    Error type for embedding server problems (unreachable, busy, error response,
+    wrong model); a refused input is EmbeddingInputError"""
 
     pass
+
+
+class EmbeddingInputError(BedBaseConfError):
+    """
+    An embedding server refused an input (400, 413 or 422), for example a BED file
+    with a region too wide for the model. Sending it again will not help.
+
+    `status` is the server's HTTP status (None when the input was refused before
+    it was sent, for example an empty BED file). `reason` is safe to show users:
+    the server's own explanation, or a short one, never a server address or a
+    file path.
+    """
+
+    def __init__(self, reason: str, status: int | None = None):
+        super().__init__(reason)
+        self.reason = reason
+        self.status = status

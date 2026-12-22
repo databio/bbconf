@@ -71,15 +71,9 @@ embedding_server:
   api_key: $EMBEDDING_API_KEY         # sent as a Bearer token
 ```
 
-The text servers speak the [Hugging Face Text Embeddings Inference (TEI)](https://huggingface.co/docs/text-embeddings-inference) API (`POST /embed`, `POST /embed_sparse`, `GET /info`). The region server speaks this API:
+The text servers speak the [Hugging Face Text Embeddings Inference (TEI)](https://huggingface.co/docs/text-embeddings-inference) API (`POST /embed`, `POST /embed_sparse`, `GET /info`). The region server speaks bbconf's [Region embedding API v1](https://github.com/databio/bbconf/blob/master/docs/region-embedding-api-v1.md) (`GET /info`, `POST /embed_bed` with the BED file as the body); that page is the full contract for anyone writing a server.
 
-- `GET /info` returns JSON with `api_version` (`"1"`), `model_id`, and `embedding_dim`.
-- `POST /embed_bed?pooling=mean` takes a raw BED file as the body (plain, or gzipped with `Content-Type: application/gzip`) and returns `{"embeddings": [[...]]}`: one vector, the float32 mean of the region vectors, the same as `np.mean(Region2VecExModel.encode(regions), axis=0)`.
-- Errors return a non-2xx status with `{"error": "...", "error_type": "..."}`.
-
-The full contract, for anyone writing a server, is [Region embedding API v1](https://github.com/databio/bbconf/blob/master/docs/region-embedding-api-v1.md).
-
-At startup bbconf calls each server's `/info` and stops if the server's model is not the one named in `path`, or if its vector size differs from the Qdrant collection's. Any other problem with a server (it can't be reached, has no such model, or rejects the key) logs a warning, and bbconf starts anyway; calls to that server fail until it is fixed. A missing model (404) or a rejected key (401, 403) is remembered, so restart bbconf after fixing it. A request that gets 429 or 503, or can't connect, is retried within its time budget, after the server's `Retry-After`.
+At startup bbconf calls each server's `/info` and stops if the server's model is not the one named in `path`, or if its vector size differs from the Qdrant collection's. Any other problem with a server (it can't be reached, has no such model, or rejects the key) logs a warning, and bbconf starts anyway; calls to that server fail until it is fixed. A missing model (404) or a rejected key (401, 403) is remembered, so restart bbconf after fixing it. A request that gets 429 or 503, or can't connect, is retried within its time budget, after the server's `Retry-After`. A text search query gives each server about 5 seconds, retries included, and that includes checking a server that has not answered since startup. A BED file (BED search, UMAP placement, indexing) gives such a server about 5 seconds to answer that check, then up to 60 seconds for the embedding; text indexing waits up to 60 seconds per batch. Requests never queue one behind another while a server is down. When a server refuses an input (400, 413 or 422), or a BED file is empty or unreadable, bbconf raises `EmbeddingInputError`, with the server's `status` (None when bbconf refused the input itself) and a `reason` that is safe to show users (never a server address or a file path). Any other server problem raises `EmbeddingServerError`.
 
 Both the servers and the in-process models are reached through one client, vendored in `bbconf/_vendor/embedclient`. Do not edit that folder.
 

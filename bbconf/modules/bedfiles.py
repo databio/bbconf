@@ -1321,11 +1321,12 @@ class BedAgentBedFile:
             )
         return self.config.r2v_encoder.forward(bed_file).reshape(1, -1)
 
-    def _embed_sparse(self, text: str) -> models.SparseVector:
+    def _embed_sparse(self, text: str, query: bool = False) -> models.SparseVector:
         """
         Create sparse embedding for text, with the local model or the server.
+        query=True for a search query (short budget).
         """
-        indices, values = self.config.sparse_encoder.embed_sparse(text)
+        indices, values = self.config.sparse_encoder.embed_sparse(text, query=query)
         return models.SparseVector(indices=indices, values=values)
 
     def _get_umap_file(self, bed_file: str | GRegionSet) -> np.ndarray:
@@ -2345,9 +2346,9 @@ class BedAgentBedFile:
                 )
             )
 
-        dense_query = list(list(self.config.dense_encoder.embed(query))[0])
+        dense_query = self.config.dense_encoder.forward(query).tolist()
         if self.config.sparse_encoder:
-            sparse_embeddings = self._embed_sparse(query)
+            sparse_embeddings = self._embed_sparse(query, query=True)
 
             hybrid_query = [
                 # Dense retrieval: semantic understanding

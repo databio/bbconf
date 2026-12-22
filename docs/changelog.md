@@ -3,6 +3,18 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
+## [0.18.1] - 2026-12-22
+### Added:
+- `EmbeddingInputError`: an embedding server refused an input (400, 413 or 422), for example a BED file with a region too wide for the model, or the BED file was empty or unreadable. It carries the server's `status` (None when bbconf refused the input before sending it) and a `reason` that is safe to show users: the server's own explanation, never its address or a file path. Sending the input again will not help, so it is no longer an `EmbeddingServerError`.
+
+### Changed:
+- Search queries (text search, hybrid search) give each embedding server about 5 seconds, retries and the server's first check included, instead of 60, so a down or busy server fails a search within a few seconds. A BED file (BED search, UMAP placement, indexing) gives a server that has not answered since startup about 5 seconds to answer before its embedding gets the usual 60 seconds, so requests no longer queue one behind another while that server is down. Text indexing keeps 60 seconds.
+- The vendored embedding client is embedclient 1.3.0 (was 1.2.0).
+
+### Fixed:
+- README: the region server section now points to the Region embedding API v1 spec. It said gzipped BED is sent as `application/gzip`; bbconf sends `application/octet-stream` and servers detect gzip by its first bytes.
+- Region embedding API v1 spec: the client section now says that a refused input becomes `EmbeddingInputError` and how a server that was down at startup is checked.
+
 ## [0.18.0] - 2026-12-21
 ### Added:
 - The region embedding API v1 spec, `docs/region-embedding-api-v1.md`: the contract a region embedding server implements for `embedding_server.region_url`.

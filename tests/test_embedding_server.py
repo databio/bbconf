@@ -21,7 +21,7 @@ from bbconf._vendor.embedclient import _client
 from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 from bbconf.config_parser.models import ConfigEmbeddingServer
 from bbconf.embedding_server import RegionEmbeddingServer, TextEmbeddingServer
-from bbconf.exceptions import EmbeddingServerError
+from bbconf.exceptions import EmbeddingInputError, EmbeddingServerError
 from bbconf.modules.bedfiles import BedAgentBedFile
 
 from .conftest import DATA_PATH
@@ -185,14 +185,121 @@ def test_region_set_is_sent_in_its_own_order(tmp_path):
     ]
 
 
-def test_error_is_reported_as_embedding_server_error(tmp_path):
-    handler, _ = fake_region_server()
-    use(regions=handler)
+REFUSAL = (
+    "region 5 (chr1:0-248956422) overlaps 70000 universe regions; the limit is 65536"
+)
+
+
+def refuses(handler, route, status, error):
+    """This server, except that `route` refuses every input with `status`."""
+
+    def refusing(request: httpx.Request) -> httpx.Response:
+        if request.url.path == route:
+            return httpx.Response(
+                status, json={"error": error, "error_type": "Validation"}
+            )
+        return handler(request)
+
+    return refusing
+
+
+@pytest.mark.parametrize("status", [400, 413, 422])
+def test_refused_input_is_embedding_input_error(status, tmp_path):
+    # The client's status and reason pass through; neither names the server's address.
+    region_handler, _ = fake_region_server()
+    tei_handler, _ = fake_tei()
+    use(
+        regions=refuses(region_handler, "/embed_bed", status, REFUSAL),
+        tei=refuses(tei_handler, "/embed", 413, "batch size 2 > maximum 1"),
+    )
     server = RegionEmbeddingServer(REGION_MODEL, url="http://regions")
+    with pytest.raises(EmbeddingInputError) as e:
+        server.forward(BED_FILE)
+    assert (e.value.status, e.value.reason) == (status, REFUSAL)
+    assert str(e.value) == REFUSAL and "http://" not in str(e.value)
+    assert not isinstance(e.value, EmbeddingServerError)
+
+    with pytest.raises(EmbeddingInputError) as e:
+        TextEmbeddingServer(TEXT_MODEL, url="http://tei").embed("x")
+    assert e.value.status == 413
+
+    # refused by the client, before sending
     empty = tmp_path / "empty.bed"
     empty.write_text("")
-    with pytest.raises(EmbeddingServerError, match="empty"):
+    with pytest.raises(EmbeddingInputError) as e:
         server.forward(str(empty))
+    assert e.value.status is None and "empty" in e.value.reason
+
+    with pytest.raises(EmbeddingInputError) as e:
+        server.forward(str(tmp_path / "missing.bed"))
+    assert e.value.status is None and str(tmp_path) not in str(e.value)
+
+
+def switchable(handler, up, name):
+    """This server while up[name] is true; refuses connections while it is false."""
+
+    def maybe(request: httpx.Request) -> httpx.Response:
+        return handler(request) if up[name] else unreachable(request)
+
+    return maybe
+
+
+@pytest.mark.parametrize("down", ["dense", "sparse"])
+def test_search_queries_fail_fast_but_indexing_waits(down):
+    up = {"dense": True, "sparse": True}
+    use(
+        dense=switchable(fake_tei()[0], up, "dense"),
+        sparse=switchable(
+            fake_tei(model_id=SPARSE_MODEL, pooling="splade")[0], up, "sparse"
+        ),
+    )
+    dense = TextEmbeddingServer(TEXT_MODEL, url="http://dense")
+    sparse = TextEmbeddingServer(SPARSE_MODEL, kind="sparse", url="http://sparse")
+    dense.check()
+    sparse.check()
+    bed_agent = object.__new__(BedAgentBedFile)
+    bed_agent.config = SimpleNamespace(
+        dense_encoder=dense,
+        sparse_encoder=sparse,
+        qdrant_client=SimpleNamespace(
+            query_points=lambda **k: SimpleNamespace(points=[])
+        ),
+        config=SimpleNamespace(qdrant=SimpleNamespace(hybrid_collection="h")),
+    )
+    up[down] = False
+
+    start = _client._monotonic()
+    with pytest.raises(EmbeddingServerError):
+        bed_agent.hybrid_search("liver", with_metadata=False)
+    assert _client._monotonic() - start < 5
+
+    index = dense.embed if down == "dense" else sparse.embed_sparse
+    start = _client._monotonic()
+    with pytest.raises(EmbeddingServerError):
+        index("doc")
+    assert _client._monotonic() - start > 5
+
+
+@pytest.mark.parametrize("kind", ["text", "region"])
+def test_server_down_at_startup_fails_a_query_within_5_seconds(kind):
+    up = {"tei": False, "regions": False}
+    use(
+        tei=switchable(fake_tei()[0], up, "tei"),
+        regions=switchable(fake_region_server()[0], up, "regions"),
+    )
+    if kind == "text":
+        server = TextEmbeddingServer(TEXT_MODEL, url="http://tei")
+        query, shape = (lambda: server.forward("q")), (4,)
+    else:
+        server = RegionEmbeddingServer(REGION_MODEL, url="http://regions")
+        query, shape = (lambda: server.forward(BED_FILE)), (3,)
+    server.check()  # warns; startup goes on
+    start = _client._monotonic()
+    with pytest.raises(EmbeddingServerError):
+        query()
+    assert _client._monotonic() - start < 5  # the 10 s /info budget would give about 9
+    up.update(tei=True, regions=True)  # the server is back, no restart
+    assert query().shape == shape
 
 
 def test_check_learns_dim():

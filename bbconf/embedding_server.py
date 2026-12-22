@@ -22,13 +22,29 @@ from gtars.models import RegionSet as GRegionSet
 from bbconf._vendor.embedclient import (
     EmbedClient,
     EmbedError,
+    EmbedInputError,
     EmbedModelMismatch,
     _local,
 )
 from bbconf.const import PKG_NAME
-from bbconf.exceptions import EmbeddingServerError
+from bbconf.exceptions import (
+    BedBaseConfError,
+    EmbeddingInputError,
+    EmbeddingServerError,
+)
 
 _LOGGER = logging.getLogger(PKG_NAME)
+
+
+def _bbconf_error(e: EmbedError) -> BedBaseConfError:
+    """
+    bbconf's error for one the client raised. A refused input keeps the client's
+    status and reason, which name no server address or file path, so callers may
+    show the reason to users; anything else is a server problem, for the log.
+    """
+    if isinstance(e, EmbedInputError):
+        return EmbeddingInputError(e.reason, status=e.status)
+    return EmbeddingServerError(str(e))
 
 
 class _Embedder:
@@ -85,8 +101,8 @@ class _Embedder:
         Raises EmbeddingServerError if the server serves another model or speaks
         another API version, or if a model run in this process can not be loaded.
         Any other server problem (unreachable, no such model, rejected key) logs a
-        warning and returns, so one bad server does not stop startup; calls to
-        that server raise EmbeddingServerError.
+        warning and returns, so one bad server does not stop startup; the client
+        checks that server again on its first call.
         """
         try:
             info = self.client.check()
@@ -95,13 +111,6 @@ class _Embedder:
                 raise EmbeddingServerError(str(e)) from e
             _LOGGER.warning(f"Skipping startup check: {e}")
             return
-        # only the region API reports a version
-        version = str(info.raw.get("api_version", "1"))
-        if version.split(".")[0] != "1":
-            raise EmbeddingServerError(
-                f"{self.label} server at {self.url} speaks API version {version}, "
-                "expected 1"
-            )
         self.dim = info.dim
         size = f" ({self.dim}-d)" if self.dim else ""
         _LOGGER.info(f"{self.label}: {self.client.describe()}{size}")
@@ -119,22 +128,42 @@ class TextEmbeddingServer(_Embedder):
         super().__init__(model, kind=kind, **options)
 
     def embed(self, text: str | list[str]) -> list[np.ndarray]:
+        """Documents (indexing), with the client's long budget."""
         inputs = [text] if isinstance(text, str) else list(text)
         try:
             vectors = self.client.embed(inputs)
         except EmbedError as e:
-            raise EmbeddingServerError(str(e)) from e
+            raise _bbconf_error(e) from e
         return [np.asarray(v, dtype=np.float32) for v in vectors]
 
     def forward(self, query: str) -> np.ndarray:
-        return self.embed(query)[0]
-
-    def embed_sparse(self, text: str) -> tuple[list[int], list[float]]:
-        """Sparse (SPLADE) vector of one text, as (indices, values)."""
+        """
+        One search query, with the client's short query budget (5 s, the server's
+        first check included).
+        """
         try:
-            vector = self.client.embed_sparse([text])[0]
+            vector = self.client.embed_query(query)
         except EmbedError as e:
-            raise EmbeddingServerError(str(e)) from e
+            raise _bbconf_error(e) from e
+        return np.asarray(vector, dtype=np.float32)
+
+    def embed_sparse(
+        self, text: str, *, query: bool = False
+    ) -> tuple[list[int], list[float]]:
+        """
+        Sparse (SPLADE) vector of one text, as (indices, values).
+
+        query=True: a search query, with the client's short query budget; else a
+        document (indexing), with the long one.
+        """
+        try:
+            vector = (
+                self.client.embed_sparse_query(text)
+                if query
+                else self.client.embed_sparse([text])[0]
+            )
+        except EmbedError as e:
+            raise _bbconf_error(e) from e
         return list(vector.indices), list(vector.values)
 
 
@@ -151,6 +180,12 @@ class RegionEmbeddingServer(_Embedder):
 
     def forward(self, query: str | GRegionSet) -> np.ndarray:
         """
+        A server that has not answered since startup gets the client's 5 s query
+        budget to answer first, so BED searches and UMAP placements do not queue
+        behind one another while it is down. The file itself gets 60 s. Indexing
+        comes through here too and only meets that case when the server was down at
+        startup.
+
         Args:
             query: Path to a BED file (plain or gzipped), or a gtars RegionSet.
         """
@@ -166,9 +201,9 @@ class RegionEmbeddingServer(_Embedder):
                 with tempfile.TemporaryDirectory(prefix="bbconf-") as tmp:
                     path = os.path.join(tmp, "regions.bed.gz")
                     query.to_bed_gz(path)
-                    vector = self.client.embed_bed(path, pooling="mean")
+                    vector = self.client.embed_bed(path, pooling="mean", query=True)
             else:
-                vector = self.client.embed_bed(query, pooling="mean")
+                vector = self.client.embed_bed(query, pooling="mean", query=True)
         except EmbedError as e:
-            raise EmbeddingServerError(str(e)) from e
+            raise _bbconf_error(e) from e
         return np.asarray(vector, dtype=np.float32)
