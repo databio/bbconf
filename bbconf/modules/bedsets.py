@@ -15,6 +15,7 @@ from bbconf.exceptions import (
     BedSetNotFoundError,
     BedSetTrackHubLimitError,
 )
+from bbconf.helpers import trackdb_value
 from bbconf.models.bed_models import BedStatsModel, StandardMeta
 from bbconf.models.bedset_models import (
     BedMetadataBasic,
@@ -330,13 +331,17 @@ class BedAgentBedSet:
                         f"BigBed file for bedfile {bs2bf_obj.bedfile_id} not found."
                     )
                     continue
-                trackDb_txt = (
-                    trackDb_txt + f"track\t {bed_obj.name}\n"
-                    "type\t bigBed\n"
-                    f"bigDataUrl\t {bigbed_url} \n"
-                    f"shortLabel\t {bed_obj.name}\n"
-                    f"longLabel\t {bed_obj.description}\n"
-                    "visibility\t full\n\n"
+                name = bed_obj.name or bed_obj.id
+                description = (bed_obj.description or "").strip()
+                long_label = f"{name}: {description}" if description else name
+                trackDb_txt += (
+                    # track must start with a letter and use only [A-Za-z0-9_-]
+                    f"track\tbedbase_{bed_obj.id}\n"
+                    "type\tbigBed\n"
+                    f"bigDataUrl\t{bigbed_url}\n"
+                    f"shortLabel\t{trackdb_value(name, 17) or bed_obj.id[:17]}\n"
+                    f"longLabel\t{trackdb_value(long_label, 76) or bed_obj.id}\n"
+                    "visibility\tfull\n\n"
                 )
         return trackDb_txt
 

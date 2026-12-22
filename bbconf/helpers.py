@@ -57,3 +57,14 @@ def get_absolute_path(path: str, base_path: str) -> str:
     if not os.path.isabs(path) or not os.path.exists(path):
         return os.path.join(base_path, path)
     return path
+
+
+def trackdb_value(text: str, limit: int) -> str:
+    """Make free text safe as one UCSC trackDb value.
+
+    Name and description come from submitters. A newline would inject trackDb
+    settings, a blank line would end the stanza, and a trailing backslash would
+    continue the line. UCSC caps shortLabel at 17 chars and longLabel at 76.
+    """
+    clean = " ".join(str(text).split())[:limit]
+    return clean.rstrip("\\ ").lstrip()
