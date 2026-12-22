@@ -10,7 +10,6 @@ from bbconf.config_parser.const import (  # DEFAULT_VEC2VEC_MODEL,
     DEFAULT_DB_DRIVER,
     DEFAULT_DB_NAME,
     DEFAULT_DB_PORT,
-    DEFAULT_QDRANT_BIVEC_COLLECTION_NAME,
     DEFAULT_QDRANT_FILE_COLLECTION_NAME,
     DEFAULT_QDRANT_HYBRID_COLLECTION_NAME,
     DEFAULT_QDRANT_PORT,
@@ -54,7 +53,6 @@ class ConfigQdrant(BaseModel):
     port: int = DEFAULT_QDRANT_PORT
     api_key: str | None = None
     file_collection: str = DEFAULT_QDRANT_FILE_COLLECTION_NAME
-    text_collection: str | None = DEFAULT_QDRANT_BIVEC_COLLECTION_NAME
     hybrid_collection: str | None = DEFAULT_QDRANT_HYBRID_COLLECTION_NAME
 
 
@@ -68,7 +66,6 @@ class ConfigPath(BaseModel):
     # vec2vec: str = DEFAULT_VEC2VEC_MODEL
     text2vec: str = DEFAULT_TEXT2VEC_MODEL
     sparse_model: str = DEFAULT_SPARSE_MODEL
-    umap_model: str | None = None  # Path or link to pre-trained UMAP model
 
 
 class ConfigEmbeddingServer(BaseModel):

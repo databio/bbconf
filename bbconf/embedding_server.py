@@ -6,7 +6,8 @@ Each adapter embeds with one model, either through an HTTP server (the
 process ("local" mode, the default when no URL is set). The same calls work in
 both modes, so the rest of bbconf does not care which one it has.
 
-- Text (dense and sparse): `embed`, `forward`, `embed_sparse`.
+- Text: `embed` and `embed_sparse` for documents (indexing), `forward` and
+  `forward_sparse` for search queries.
 - Regions: `forward`.
 
 Remote mode imports no model library; local mode imports them when first used.
@@ -133,7 +134,8 @@ class _Embedder:
 class TextEmbeddingServer(_Embedder):
     """
     Dense or sparse text embeddings. `embed` matches fastembed's
-    `TextEmbedding.embed`, and `forward` matches geniml's query2vec.
+    `TextEmbedding.embed`, and `forward` matches geniml's query2vec. The sparse
+    pair, `embed_sparse` and `forward_sparse`, works the same way.
     """
 
     label = "text embedding"
@@ -162,20 +164,26 @@ class TextEmbeddingServer(_Embedder):
         return np.asarray(vector, dtype=np.float32)
 
     def embed_sparse(
-        self, text: str, *, query: bool = False
-    ) -> tuple[list[int], list[float]]:
+        self, text: str | list[str]
+    ) -> list[tuple[list[int], list[float]]]:
         """
-        Sparse (SPLADE) vector of one text, as (indices, values).
+        Sparse (SPLADE) vectors of documents (indexing), one (indices, values)
+        pair per text, with the client's long budget.
+        """
+        inputs = [text] if isinstance(text, str) else list(text)
+        try:
+            vectors = self.client.embed_sparse(inputs)
+        except EmbedError as e:
+            raise _bbconf_error(e) from e
+        return [(list(v.indices), list(v.values)) for v in vectors]
 
-        query=True: a search query, with the client's short query budget; else a
-        document (indexing), with the long one.
+    def forward_sparse(self, query: str) -> tuple[list[int], list[float]]:
+        """
+        Sparse vector of one search query, as (indices, values), with the
+        client's short query budget.
         """
         try:
-            vector = (
-                self.client.embed_sparse_query(text)
-                if query
-                else self.client.embed_sparse([text])[0]
-            )
+            vector = self.client.embed_sparse_query(query)
         except EmbedError as e:
             raise _bbconf_error(e) from e
         return list(vector.indices), list(vector.values)

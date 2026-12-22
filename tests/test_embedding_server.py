@@ -140,7 +140,8 @@ def test_sparse_embed_is_sorted_by_index():
     handler, seen = fake_tei(model_id=SPARSE_MODEL, pooling="splade")
     use(tei=handler)
     server = TextEmbeddingServer(SPARSE_MODEL, kind="sparse", url="http://tei")
-    assert server.embed_sparse("a query") == ([7, 42], [0.25, 1.5])
+    assert server.forward_sparse("a query") == ([7, 42], [0.25, 1.5])
+    assert server.embed_sparse(["a", "b"]) == [([7, 42], [0.25, 1.5])] * 2
     assert seen[-1].url.path == "/embed_sparse"
     assert "Authorization" not in seen[-1].headers
 
@@ -395,9 +396,7 @@ def test_server_problem_does_not_stop_startup(handler, reason, caplog):
     )
     cfg._config = SimpleNamespace(
         path=SimpleNamespace(text2vec=TEXT_MODEL, region2vec=REGION_MODEL),
-        qdrant=SimpleNamespace(
-            hybrid_collection="h", text_collection="t", file_collection="bedbase"
-        ),
+        qdrant=SimpleNamespace(hybrid_collection="h", file_collection="bedbase"),
     )
     cfg.qdrant_client = SimpleNamespace(
         get_collection=lambda collection_name: collection
@@ -440,9 +439,7 @@ def test_qdrant_dim_mismatch_raises():
         get_collection=lambda collection_name: collection
     )
     cfg._config = SimpleNamespace(
-        qdrant=SimpleNamespace(
-            hybrid_collection="h", text_collection="t", file_collection="bedbase"
-        )
+        qdrant=SimpleNamespace(hybrid_collection="h", file_collection="bedbase")
     )
     with pytest.raises(EmbeddingServerError, match="3-d .* 100-d"):
         cfg._check_server_dims()
@@ -552,10 +549,9 @@ def test_local_vectors_are_what_the_models_make(tmp_path):
         SPARSE_MODEL, kind="sparse", local_engine="sentence-transformers"
     )
     direct = sentence_transformers.SparseEncoder(SPARSE_MODEL).encode(text).coalesce()
-    assert sparse.embed_sparse(text) == (
-        direct.indices().tolist()[0],
-        direct.values().tolist(),
-    )
+    assert sparse.embed_sparse(text) == [
+        (direct.indices().tolist()[0], direct.values().tolist())
+    ]
 
     unsorted = tmp_path / "unsorted.bed"
     unsorted.write_text("chr2\t100\t900\nchr1\t500\t1200\nchr1\t100\t650\n")

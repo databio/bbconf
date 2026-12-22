@@ -16,7 +16,7 @@
 
 - Reading and validating YAML configuration files
 - Setting up and managing connections to PostgreSQL, Qdrant, S3, and PEPHub
-- Loading ML models (Region2Vec, text embedders, sparse encoders, UMAP) used for BED file search
+- Loading ML models (Region2Vec, text embedders, sparse encoders) used for BED file search
 - Providing high-level Python interfaces for querying and managing BED files and BED sets
 - Exposing a unified `BedBaseAgent` object that all downstream tools use to interact with the platform
 
