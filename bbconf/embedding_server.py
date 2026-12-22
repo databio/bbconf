@@ -47,6 +47,21 @@ def _bbconf_error(e: EmbedError) -> BedBaseConfError:
     return EmbeddingServerError(str(e))
 
 
+def _file_of(regions: GRegionSet) -> str | None:
+    """
+    The BED file a RegionSet was read from, if it is still on disk; else None.
+    Sending that file skips rewriting the regions (about 3 s per million). It
+    holds exactly the set's regions: gtars gives a derived or in-memory set no
+    path, and sort(), its only in-place change, does not matter because the
+    server parses the file with the same RegionSet, which sorts it the same way.
+    """
+    try:
+        path = regions.path
+    except ValueError:  # "RegionSet has no associated path"
+        return None
+    return path if path and os.path.isfile(path) else None
+
+
 class _Embedder:
     """One model, served at one base URL or run in this process."""
 
@@ -196,14 +211,15 @@ class RegionEmbeddingServer(_Embedder):
                 regions = query if isinstance(query, GRegionSet) else GRegionSet(query)
                 model = _local.load("region", self.model)
                 return np.mean(model.encode(regions), axis=0)
-            if isinstance(query, GRegionSet):
+            path = _file_of(query) if isinstance(query, GRegionSet) else query
+            if path is not None:
+                vector = self.client.embed_bed(path, pooling="mean", query=True)
+            else:
                 # the RegionSet's own (sorted) order is what the local model embeds
                 with tempfile.TemporaryDirectory(prefix="bbconf-") as tmp:
                     path = os.path.join(tmp, "regions.bed.gz")
                     query.to_bed_gz(path)
                     vector = self.client.embed_bed(path, pooling="mean", query=True)
-            else:
-                vector = self.client.embed_bed(query, pooling="mean", query=True)
         except EmbedError as e:
             raise _bbconf_error(e) from e
         return np.asarray(vector, dtype=np.float32)
