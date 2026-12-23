@@ -57,11 +57,11 @@ local = [
 # UMAP models (path.umap_model); off unless configured
 umap = [
     "umap-learn >= 0.5.8",
-    # Pin to the 0.6.x line the saved UMAP/NNDescent indexes were built with.
-    # pynndescent 0.7+ renamed an internal search-tree attribute
-    # (search_tree_leaf_size -> search_tree_leaf_budget), which breaks loading
-    # of previously pickled indexes (AttributeError on NNDescent).
-    "pynndescent >= 0.6.0, < 0.7.0",
+    # Must match the pynndescent that saved the model. The model for the
+    # current bedbase.org map (hg38_umap_model_all_3_13.joblib) was saved with
+    # 0.5; 0.6 cannot load it (AttributeError: no 'quantization'). Change this
+    # together with the model.
+    "pynndescent >= 0.5.13, < 0.6.0",
 ]
 test = [
     "bbconf[local]",
