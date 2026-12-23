@@ -16,7 +16,8 @@ This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.htm
 - **Breaking:** bi-vector text search is off unless `qdrant.text_collection` is set. That setting now defaults to unset (it was `bed_text`), so bbconf no longer opens the `bed_text` collection at startup, and `bed.text_to_bed_search()` raises `BedBaseConfError` until it is set. geniml's bi-vector classes are imported only then. BEDbase's text search is `bed.hybrid_search()`.
 - **Breaking:** UMAP models need the new `umap` extra (`pip install "bbconf[umap]"`); `umap-learn` and `pynndescent` are no longer core dependencies. Setting `path.umap_model` without the extra stops startup with a message that names it. Without `path.umap_model`, UMAP stays off and umap is never imported, as before.
 - `tqdm` is now a declared dependency. It used to come with `umap-learn`.
-- The `umap` extra pins `pynndescent` to 0.5, which saved the UMAP model for the current bedbase.org map (`hg38_umap_model_all_3_13.joblib`). The old 0.6 pin could not load that model.
+- The `umap` extra needs umap-learn 0.6.1 and pynndescent 0.8.1 or newer, and so Python 3.11 or newer. The old pin to pynndescent 0.6 could not load the UMAP model for the current bedbase.org map (`hg38_umap_model_all_3_13.joblib`); 0.8.1 is the first recent release that can.
+- A UMAP model at a URL is downloaded to a temporary file before loading, which halves the memory it needs at startup, and the download now times out instead of waiting forever.
 
 ## [0.18.2] - 2026-12-22
 ### Changed:
