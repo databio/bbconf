@@ -577,15 +577,24 @@ class BedBaseConfig:
 
         umap_model = None
         if model_path.startswith(("http://", "https://")):
-            import io
+            import tempfile
 
             import requests
 
             try:
-                response = requests.get(model_path)
-                response.raise_for_status()
-                buffer = io.BytesIO(response.content)
-                umap_model = joblib.load(buffer)
+                # Download to a temporary file: loading from the download held
+                # in memory needs twice the memory (the model is about 800 MB).
+                with (
+                    requests.get(
+                        model_path, stream=True, timeout=(10, 300)
+                    ) as response,
+                    tempfile.TemporaryFile() as file,
+                ):
+                    response.raise_for_status()
+                    for chunk in response.iter_content(chunk_size=1 << 20):
+                        file.write(chunk)
+                    file.seek(0)
+                    umap_model = joblib.load(file)
                 _LOGGER.info(f"UMAP model loaded from URL: {model_path}")
             except requests.RequestException as e:
                 _LOGGER.error(f"Error downloading UMAP model from URL: {e}")

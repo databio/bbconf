@@ -55,13 +55,13 @@ local = [
     "sentence-transformers >= 5.0",
 ]
 # UMAP models (path.umap_model); off unless configured
+# pynndescent 0.8.1 is the first recent release that loads models saved by
+# older ones, like the model for the current bedbase.org map
+# (hg38_umap_model_all_3_13.joblib); 0.6 to 0.8.0 fail with an AttributeError.
+# It needs Python 3.11 or newer.
 umap = [
-    "umap-learn >= 0.5.8",
-    # Must match the pynndescent that saved the model. The model for the
-    # current bedbase.org map (hg38_umap_model_all_3_13.joblib) was saved with
-    # 0.5; 0.6 cannot load it (AttributeError: no 'quantization'). Change this
-    # together with the model.
-    "pynndescent >= 0.5.13, < 0.6.0",
+    "umap-learn >= 0.6.1",
+    "pynndescent >= 0.8.1",
 ]
 test = [
     "bbconf[local]",
