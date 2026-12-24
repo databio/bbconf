@@ -2,7 +2,8 @@ import logging
 
 from geniml.io.utils import compute_md5sum_bedset
 from sqlalchemy import Float, Numeric, func, or_, select
-from sqlalchemy.exc import IntegrityError
+from sqlalchemy.exc import IntegrityError, OperationalError
+from sqlalchemy.exc import TimeoutError as PoolTimeoutError
 from sqlalchemy.orm import Session
 
 from bbconf.config_parser import BedBaseConfig
@@ -77,8 +78,8 @@ class BedAgentBedSet:
                     setattr(plots, plot.name, FileModel(**plot.__dict__))
 
                 stats = BedSetStats(
-                    mean=BedStatsModel(**bedset_obj.bedset_means),
-                    sd=BedStatsModel(**bedset_obj.bedset_standard_deviation),
+                    mean=BedStatsModel(**(bedset_obj.bedset_means or {})),
+                    sd=BedStatsModel(**(bedset_obj.bedset_standard_deviation or {})),
                 ).model_dump()
 
                 # Include collection-level distribution stats if available.
@@ -187,8 +188,8 @@ class BedAgentBedSet:
             if not bedset_object:
                 raise BedSetNotFoundError(f"Bedset with id: {identifier} not found.")
             return BedSetStats(
-                mean=BedStatsModel(**bedset_object.bedset_means),
-                sd=BedStatsModel(**bedset_object.bedset_standard_deviation),
+                mean=BedStatsModel(**(bedset_object.bedset_means or {})),
+                sd=BedStatsModel(**(bedset_object.bedset_standard_deviation or {})),
             )
 
     def get_distributions(self, identifier: str) -> BedSetDistributions:
@@ -359,9 +360,13 @@ class BedAgentBedSet:
         no_fail: bool = False,
         overwrite: bool = False,
         processed: bool = True,
+        summary_seconds: int | None = None,
     ) -> None:
         """
         Create bedset in the database.
+
+        If the database is down or stops a query, this raises that error and saves
+        nothing, not a bedset without its summary.
 
         Args:
             identifier: Bedset identifier.
@@ -376,6 +381,8 @@ class BedAgentBedSet:
             no_fail: Do not raise an error if bedset already exists.
             overwrite: Overwrite the record in the database.
             processed: Flag to indicate that bedset is processed. [Default: True].
+            summary_seconds: Time limit for each query of the summary, instead of
+                the connection's own limit. For sets of several thousand files.
 
         Returns:
             None.
@@ -387,7 +394,13 @@ class BedAgentBedSet:
             # Also compute collection-level distribution aggregation
             # (populated for gtars-processed beds; skipped gracefully otherwise).
             try:
-                dist_stats = aggregate_collection(self._db_engine.engine, bedid_list)
+                dist_stats = aggregate_collection(
+                    self._db_engine.engine,
+                    bedid_list,
+                    statement_seconds=summary_seconds,
+                )
+            except (OperationalError, PoolTimeoutError):
+                raise
             except Exception:
                 _LOGGER.exception(
                     "Distribution aggregation failed (beds may lack distributions); continuing without bedset_stats."
@@ -460,6 +473,8 @@ class BedAgentBedSet:
             raise BEDFileNotFoundError(
                 "Failed to create bedset. One of the bedfiles does not exist."
             )
+        except (OperationalError, PoolTimeoutError):
+            raise
         except Exception as _:
             if not no_fail:
                 raise BedBaseConfError("Failed to create bedset. SQL error.")

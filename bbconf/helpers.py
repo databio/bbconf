@@ -1,5 +1,7 @@
 import logging
 import os
+import re
+from typing import NamedTuple
 
 from yacman import select_config
 
@@ -68,3 +70,31 @@ def trackdb_value(text: str, limit: int) -> str:
     """
     clean = " ".join(str(text).split())[:limit]
     return clean.rstrip("\\ ").lstrip()
+
+
+class Accession(NamedTuple):
+    """A GEO or ENCODE accession, spelled as ``bed_metadata`` stores it."""
+
+    stored: str
+    is_experiment: bool
+
+
+def parse_accession(query: str) -> Accession | None:
+    """
+    Recognize a GEO or ENCODE accession, with or without its source prefix.
+
+    GEO accessions are stored in lower case ("geo:gse192947"), ENCODE ones in
+    upper case ("encode:ENCSR970ACM").
+
+    Args:
+        query: Text typed by a user.
+
+    Returns:
+        The accession, or None if the query is anything else.
+    """
+    text = re.sub("^(geo|encode):", "", "".join(query.split()), flags=re.IGNORECASE)
+    if re.fullmatch(r"gs[em]\d+", text, re.IGNORECASE):
+        return Accession(f"geo:{text.lower()}", text[2] in "eE")
+    if re.fullmatch(r"enc(sr|ff)[0-9a-z]{6}", text, re.IGNORECASE):
+        return Accession(f"encode:{text.upper()}", text[3] in "sS")
+    return None

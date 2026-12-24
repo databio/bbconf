@@ -8,18 +8,19 @@ import pytest
 from gtars.models import RegionSet as GRegionSet
 from qdrant_client.models import PointIdsList
 from sqlalchemy.orm import Session
-from sqlalchemy.sql import select
+from sqlalchemy.sql import delete, select
 
 from bbconf.bbagent import BedBaseAgent
 from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 from bbconf.const import DEFAULT_LICENSE
-from bbconf.db_utils import Bed, BedMetadata, Files
+from bbconf.db_utils import Bed, BedMetadata, BedStats, Files
 from bbconf.exceptions import (
     BedBaseConfError,
     BedFIleExistsError,
     BEDFileNotFoundError,
     QdrantInstanceNotInitializedError,
 )
+from bbconf.models.bed_models import BedStatsModel
 from bbconf.modules.bedfiles import BedAgentBedFile, _bed_id_from_point_id
 
 from .conftest import CONFIG_PATH, DATA_PATH, SERVICE_UNAVAILABLE, get_bbagent
@@ -201,6 +202,17 @@ class Test_BedFile_Agent:
         # count is only computed on the first page
         assert return_result.count is None
         assert return_result.offset == 1
+
+    def test_get_file_without_statistics(self, bbagent_obj):
+        with ContextManagerDBTesting(config=bbagent_obj.config, add_data=True):
+            with Session(bbagent_obj.config.db_engine.engine) as session:
+                session.execute(delete(BedStats))
+                session.commit()
+
+            result = bbagent_obj.bed.get(BED_TEST_ID, full=True)
+
+        assert result.stats == BedStatsModel()
+        assert result.files.bed_file is not None
 
     def test_get_list_after_walks_every_id_once(self, bbagent_obj):
         extra_ids = [f"{i:032x}" for i in range(1, 8)]

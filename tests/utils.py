@@ -1,8 +1,10 @@
 from typing import Union
 
+import pytest
 from sqlalchemy.orm import Session
 
 from bbconf.config_parser.bedbaseconfig import BedBaseConfig
+from bbconf.config_parser.models import ConfigDB
 from bbconf.db_utils import Bed, BedFileBedSetRelation, BedSets, BedStats, Files
 
 BED_TEST_ID = "bbad85f21962bb8d972444f7f9a3a932"
@@ -73,6 +75,28 @@ def get_plots() -> dict:
         "path_thumbnail": "data/plots/bbad85f21962bb8d972444f7f9a3a932_chrombins.png",
         "bedfile_id": BED_TEST_ID,
     }
+
+
+def refuse_real_database(database: ConfigDB) -> None:
+    """
+    Stop the whole test run, before it connects, unless this is a test database.
+
+    The tests drop every BEDbase table. Port 5432 is never accepted: that is where
+    a tunnel to a real server usually listens.
+    """
+    if (
+        database.host in ("localhost", "127.0.0.1")
+        and database.port != 5432
+        and database.database.endswith("_test")
+    ):
+        return
+    pytest.exit(
+        "These tests drop every BEDbase table, so they run only on a database on "
+        "localhost, on another port than 5432, with a name that ends in _test. "
+        f"They were given {database.host}:{database.port}/{database.database}. "
+        "See tests/README.md.",
+        returncode=pytest.ExitCode.USAGE_ERROR,
+    )
 
 
 class ContextManagerDBTesting:

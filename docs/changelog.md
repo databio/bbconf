@@ -3,6 +3,37 @@
 This project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html) and [Keep a Changelog](https://keepachangelog.com/en/1.0.0/) format.
 
 
+## [0.20.0] - 2026-12-24
+### Added:
+- `bed.sql_search()` finds the files of a GEO or ENCODE accession (GSE, GSM, ENCSR, ENCFF), with or without the `geo:` or `encode:` prefix, and files with the accession in their name or description.
+- `agent.count_beds(genome, bed_compliance)`: the number of files, up to an hour old.
+- `helpers.parse_accession()` recognizes a GEO or ENCODE accession and spells it as the database stores it.
+- Indexes for search and paging: `ix_bed_genome_id`, `ix_bed_metadata_assay_id`, `ix_bed_search` and `ix_bed_metadata_search`. **Requires a DB migration** (`e5b1d7a40c92`). It builds them itself only on a database of up to 10,000 files. On a bigger one, build them by hand first with `CREATE INDEX CONCURRENTLY`; until then the migration stops and lists them. It also stops if it cannot lock a table within 5 seconds, because every read of that table waits behind it. Nothing has changed then: run it again.
+- `bbconf.bulk`, for jobs that read or write a large part of the database. `gentle_batches()` splits the work into small batches with pauses, `wait_until_calm()` waits while bedbase.org is slow and stops the job (`DatabaseBusy`) after ten slow minutes, and `limit_statements()` gives each statement of a job 60 seconds, unless `PGOPTIONS` asks for more.
+- `database.statement_timeout_seconds` in the config: Postgres cancels any query of this agent that runs longer. For web servers only. Without it there is no limit, as before, and migrations never have one.
+- `agent.genomes_are_cached()`, `agent.assays_are_cached()`, `agent.stats_are_cached()` and `bed.search_is_cached()` say whether an answer needs a new scan. They never wait, so a web server can ask before it queues a request.
+- `bedset.create(summary_seconds=...)`: a time limit for each query of the summary, for a web server whose own limit is too short for a large BED set.
+- `BedListResult`, `BedListSearchResult` and `BedSetListResult` have an optional `notice` (`message` and `url`). bbconf leaves it empty; bedhost uses it to point a caller to a better way, such as a download.
+
+### Changed:
+- `bed.get_ids_list()` reads far less from the database, and a page costs the same at any depth when you page with `after`. It picks the ids of the page first, then loads those rows by key.
+- `bed.sql_search()` reads far less from the database. It runs the search once and keeps the matching ids for ten minutes, so later pages load only their own rows. A file added in that time can be missing from a search somebody just made.
+- **Breaking:** `bed.sql_search()` returns results in id order, and its `count` stops at 10,000 (`MAX_SEARCH_MATCHES`): no more files than that can be paged through. Text of one or two characters must equal the whole value. Part of a BED id finds nothing, only the full id does. `%` and `_` are plain characters.
+- The `count` of `bed.get_ids_list()`, `agent.get_list_genomes()` and `agent.get_list_assays()` can be up to an hour old. One caller counts again; meanwhile, and if that count fails, the others get the old one.
+- `agent.get_stats()` uses the same count, so it no longer reads the whole `bed` table twice more.
+- **Breaking:** `bedset.create()` raises the database's error when a query of the summary is stopped, and saves nothing. Before, it saved the BED set without its summary and reported success.
+- A JSON value of more than 1,000,000 characters is refused with a `ValueError` before it is sent to the database. Postgres needs about 30 times its size in memory, and a 66 MB value stopped the server.
+- `bed.reindex_qdrant()` and `bed.reindex_hybrid_search()` read and write the database a batch at a time, also for `purge`, and wait while bedbase.org is slow.
+
+### Fixed:
+- `bed.reindex_qdrant()` marks the files of the last, incomplete batch as indexed. It uploaded them, but never saved the mark.
+- `bed.get(full=True)` works for a file that has no statistics. The statistics are then empty. Before, it raised an `AttributeError`.
+- `bedset.get(full=True)` and `bedset.get_statistics()` work for a BED set whose means or standard deviations were never saved. Before, they raised a `TypeError`.
+
+### Removed:
+- **Breaking:** `bed.search_external_file()`. Use `bed.sql_search()` with the accession.
+- The indexes `genome_alias_index`, `ix_bed_id` and `ix_bed_metadata_id`. The first is replaced by `ix_bed_genome_id`; the other two were copies of the primary keys.
+
 ## [0.19.0] - 2026-12-22
 ### Added:
 - `embedding_server.text_max_input_length`: the token limit the text server must report, for a `path.text2vec` model whose limit is not all-MiniLM-L6-v2's 256.

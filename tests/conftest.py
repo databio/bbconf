@@ -2,17 +2,15 @@ import os
 
 import pytest
 
+from bbconf import bulk
 from bbconf.bbagent import BedBaseAgent
+from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 
-from .utils import BED_TEST_ID
+from .utils import BED_TEST_ID, refuse_real_database
 
-DB_CMD = """
-docker run --rm -it --name bedbase-test \
-  -e POSTGRES_USER=postgres \
-  -e POSTGRES_PASSWORD=docker\
-  -e POSTGRES_DB=bedbase \
-  -p 5432:5432 postgres
-"""
+# The database of tests/README.md. config_test.yaml reads these two.
+os.environ.setdefault("BBCONF_TEST_DB_PORT", "55432")
+os.environ.setdefault("BBCONF_TEST_DB_NAME", "bedbase_test")
 
 TESTS_DIR = os.path.dirname(os.path.abspath(__file__))
 
@@ -34,6 +32,7 @@ SERVICE_UNAVAILABLE = False
 
 
 if not SERVICE_UNAVAILABLE:
+    refuse_real_database(BedBaseConfig._read_config_file(CONFIG_PATH).database)
     agent = BedBaseAgent(config=CONFIG_PATH)
 
 
@@ -44,6 +43,20 @@ def get_bbagent():
 @pytest.fixture(scope="function")
 def bbagent_obj():
     yield agent
+
+
+@pytest.fixture(autouse=True)
+def forget_cached_answers():
+    """Each test builds its own database, so nothing may be kept from the last one."""
+    yield
+    agent._counts_cache.clear()
+    agent.bed._matches.clear()
+
+
+@pytest.fixture(autouse=True)
+def calm_api(monkeypatch):
+    """Bulk jobs ask bedbase.org how it is doing. The tests must not."""
+    monkeypatch.setattr(bulk, "strain", lambda: None)
 
 
 @pytest.fixture()

@@ -3,7 +3,7 @@ from typing import Optional
 
 from pydantic import BaseModel, ConfigDict, model_validator
 
-from .base_models import FileModel
+from .base_models import FileModel, Notice
 from .bed_models import BedMetadataBasic, BedStatsModel
 
 
@@ -78,6 +78,7 @@ class BedSetListResult(BaseModel):
     limit: int
     offset: int
     results: list[BedSetMetadata]
+    notice: Notice | None = None  # filled in by bedhost, never here
 
 
 class BedSetBedFiles(BaseModel):
