@@ -2,11 +2,13 @@ import datetime
 import logging
 import statistics
 import threading
+import time
+from collections import Counter
+from concurrent.futures import Future
 from functools import cached_property
 from pathlib import Path
 
 import numpy as np
-from cachetools import TTLCache
 from sqlalchemy.engine import ScalarResult
 from sqlalchemy.orm import Session
 from sqlalchemy.sql import and_, distinct, func, or_, select
@@ -48,6 +50,17 @@ from .const import PKG_NAME
 
 _LOGGER = logging.getLogger(PKG_NAME)
 
+# Counts that read a whole table or index. Each is kept for an hour.
+COUNTS = {
+    "files": select(Bed.genome_alias, Bed.bed_compliance, func.count()).group_by(
+        Bed.genome_alias, Bed.bed_compliance
+    ),
+    "assays": select(BedMetadata.assay, func.count()).group_by(BedMetadata.assay),
+    "bedsets": select(func.count(BedSets.id)),
+}
+COUNT_SECONDS = 3600
+COUNT_RETRY_SECONDS = 300  # after a count that failed, if there is an older one
+
 
 class BedBaseAgent:
     def __init__(
@@ -72,13 +85,11 @@ class BedBaseAgent:
         self._snapshot = BedAgentSnapshot(self.config)
         self._analysis_files = BedAgentAnalysisFile(self.config)
 
-        # get_stats() runs three uncached COUNT queries on the multi-hundred-
-        # thousand-row bed table and is called on hot paths (the stats endpoint
-        # plus the neighbours/list/search result builders). Cache the result
-        # with a TTL so those paths do not hit the database on every request.
-        # The lock guards the cache dict only, never the DB query itself.
-        self._stats_cache = TTLCache(maxsize=1, ttl=3600)
-        self._stats_lock = threading.Lock()
+        # Name in COUNTS: (rows, when to count again), and the counts that run now.
+        # The lock guards these two dicts only. It is never held during a query.
+        self._counts_cache: dict[str, tuple[list, float]] = {}
+        self._counts_running: dict[str, Future] = {}
+        self._counts_lock = threading.Lock()
 
     @property
     def bed(self) -> BedAgentBedFile:
@@ -109,37 +120,17 @@ class BedBaseAgent:
 
     def get_stats(self) -> StatsReturn:
         """
-        Get statistics for a bed file.
-
-        The result is cached with a TTL because this runs three COUNT queries
-        against the large bed table and is called on hot API paths.
+        Get the number of BED files, BED sets and genomes, up to an hour old.
 
         Returns:
             Statistics.
         """
-        with self._stats_lock:
-            cached = self._stats_cache.get("stats")
-        if cached is not None:
-            return cached
-
-        with Session(self.config.db_engine.engine) as session:
-            number_of_bed = session.execute(select(func.count(Bed.id))).one()[0]
-            number_of_bedset = session.execute(select(func.count(BedSets.id))).one()[0]
-
-            number_of_genomes = session.execute(
-                select(func.count(distinct(Bed.genome_alias)))
-            ).one()[0]
-
-        stats = StatsReturn(
-            bedfiles_number=number_of_bed,
-            bedsets_number=number_of_bedset,
-            genomes_number=number_of_genomes,
+        genomes = {alias for alias, _, _ in self._counted("files")}
+        return StatsReturn(
+            bedfiles_number=self.count_beds(),
+            bedsets_number=self._counted("bedsets")[0][0],
+            genomes_number=len(genomes - {None}),
         )
-
-        with self._stats_lock:
-            self._stats_cache["stats"] = stats
-
-        return stats
 
     def get_detailed_stats(self, concise: bool = False) -> FileStats:
         """
@@ -494,38 +485,112 @@ class BedBaseAgent:
             results=results,
         )
 
+    def _counted(self, name: str) -> list[tuple]:
+        """
+        Rows of one of the ``COUNTS``, up to an hour old.
+
+        One caller counts. Meanwhile the others get the old rows at once. Only if
+        there are no old rows do they wait, and then they share the new rows or the
+        error: nobody repeats a count that just failed. If a count fails and there
+        are old rows, those stay in use.
+
+        Args:
+            name: Key of ``COUNTS``.
+
+        Returns:
+            Rows of the query.
+        """
+        with self._counts_lock:
+            rows, expires = self._counts_cache.get(name, (None, 0.0))
+            # Any running count will do: one table is read again at a time.
+            if rows is not None and (
+                time.monotonic() < expires or self._counts_running
+            ):
+                return rows
+            running = self._counts_running.get(name)
+            mine = running is None
+            if mine:
+                running = self._counts_running[name] = Future()
+        if not mine:
+            return running.result()
+
+        keep = COUNT_RETRY_SECONDS
+        try:
+            with Session(self.config.db_engine.engine) as session:
+                rows = session.execute(COUNTS[name]).all()
+            keep = COUNT_SECONDS
+        except Exception as err:
+            if rows is None:
+                running.set_exception(err)
+                raise
+            reason = getattr(err, "orig", None) or err
+            _LOGGER.warning(f"Counting {name} failed, keeping the old count: {reason}")
+        finally:
+            with self._counts_lock:
+                del self._counts_running[name]
+                if rows is not None:
+                    self._counts_cache[name] = rows, time.monotonic() + keep
+        running.set_result(rows)
+        return rows
+
+    def genomes_are_cached(self) -> bool:
+        """
+        Whether ``count_beds`` and ``get_list_genomes`` have an answer in memory.
+
+        If so, they do not wait for a count (except for the one caller an hour who
+        does the new one). This itself never waits.
+        """
+        return "files" in self._counts_cache
+
+    def assays_are_cached(self) -> bool:
+        """Whether ``get_list_assays`` has an answer in memory. Never waits."""
+        return "assays" in self._counts_cache
+
+    def stats_are_cached(self) -> bool:
+        """Whether ``get_stats`` has an answer in memory. Never waits."""
+        return self.genomes_are_cached() and "bedsets" in self._counts_cache
+
+    def count_beds(
+        self, genome: str | None = None, bed_compliance: str | None = None
+    ) -> int:
+        """
+        Number of files, up to an hour old.
+
+        Args:
+            genome: Count only this genome alias.
+            bed_compliance: Count only this BED type, e.g. "bed6+4".
+
+        Returns:
+            Number of files.
+        """
+        return sum(
+            count
+            for alias, compliance, count in self._counted("files")
+            if (not genome or alias == genome)
+            and (not bed_compliance or compliance == bed_compliance)
+        )
+
     def get_list_genomes(self) -> list[str]:
         """
-        Get list of genomes from the database.
+        Get list of genomes, the most used first. Up to an hour old.
 
         Returns:
             List of genomes.
         """
-        statement = (
-            select(Bed.genome_alias)
-            .group_by(Bed.genome_alias)
-            .order_by(func.count(Bed.genome_alias).desc())
-        )
-        with Session(self.config.db_engine.engine) as session:
-            genomes = session.execute(statement).all()
-        return [result[0] for result in genomes if result[0]]
+        totals = Counter()
+        for alias, _, count in self._counted("files"):
+            totals[alias] += count
+        return [alias for alias, _ in totals.most_common() if alias]
 
     def get_list_assays(self) -> list[str]:
         """
-        Get list of assays from the database.
+        Get list of assays, the most used first. Up to an hour old.
 
         Returns:
             List of assays.
         """
-
-        with Session(self.config.db_engine.engine) as session:
-            statement = (
-                select(BedMetadata.assay)
-                .group_by(BedMetadata.assay)
-                .order_by(func.count(BedMetadata.assay).desc())
-            )
-            results = session.execute(statement).all()
-        return [result[0] for result in results if result[0]]
+        rows = self._counted("assays")
+        return [assay for assay, _ in sorted(rows, key=lambda r: -r[1]) if assay]
 
     @cached_property
     def list_of_licenses(self) -> list[str]:

@@ -19,6 +19,13 @@ class FileModel(BaseModel):
     model_config = ConfigDict(populate_by_name=True, extra="ignore")
 
 
+class Notice(BaseModel):
+    """A short message to the caller, and the address it points to."""
+
+    message: str
+    url: str
+
+
 class StatsReturn(BaseModel):
     bedfiles_number: int = 0
     bedsets_number: int = 0

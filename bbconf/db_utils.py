@@ -1,4 +1,5 @@
 import datetime
+import json
 import logging
 import os
 from typing import Optional
@@ -50,6 +51,22 @@ CONNECT_ARGS = {
     "keepalives_count": 3,  # idle dead peer detected in ~60 s, not ~2 h
     "tcp_user_timeout": 30000,  # unacked data gives up after 30 s, not ~15 min
 }
+
+# Postgres needs about 30 times the size of a JSON value in memory to read it in,
+# and the server has about 100 MB free. A 66 MB value stopped it on 2026-12-24.
+MAX_JSON_CHARS = 1_000_000
+
+
+def dump_json(value) -> str:
+    """JSON text for the database. Refuses a value that could stop the server."""
+    text = json.dumps(value)
+    if len(text) > MAX_JSON_CHARS:
+        raise ValueError(
+            f"Refused to save a JSON value of {len(text):,} characters "
+            f"(the limit is {MAX_JSON_CHARS:,})."
+        )
+    return text
+
 
 # tables, that were created in this execution
 tables_initialized: list = []
@@ -106,7 +123,7 @@ def deliver_update_date(context):
 class Bed(Base):
     __tablename__ = "bed"
 
-    id: Mapped[str] = mapped_column(primary_key=True, index=True)
+    id: Mapped[str] = mapped_column(primary_key=True)
     name: Mapped[Optional[str]]
     genome_alias: Mapped[Optional[str]]
     genome_digest: Mapped[Optional[str]]
@@ -172,14 +189,20 @@ class Bed(Base):
     )
 
     __table_args__ = (
-        # Backs the genome filter (Bed.genome_alias == genome) and the
-        # GROUP BY genome_alias aggregations. Historically created by hand in the
-        # live DB; declared here so a fresh create_all() reproduces it exactly
-        # (name and btree deduplication included).
+        # Pages of ids for one genome, in id order, from the index alone.
         Index(
-            "genome_alias_index",
+            "ix_bed_genome_id",
             "genome_alias",
-            postgresql_with={"deduplicate_items": "true"},
+            "id",
+            postgresql_include=["bed_compliance"],
+        ),
+        # Text half of sql_search; the other half is ix_bed_metadata_search.
+        Index(
+            "ix_bed_search",
+            "name",
+            "description",
+            postgresql_using="gin",
+            postgresql_ops={"name": "gin_trgm_ops", "description": "gin_trgm_ops"},
         ),
         # Backs get_recent_beds / list_beds(order_by="submission_date"):
         # ORDER BY submission_date DESC, id ASC LIMIT n.
@@ -264,10 +287,29 @@ class BedMetadata(Base):
     id: Mapped[str] = mapped_column(
         ForeignKey("bed.id", ondelete="CASCADE"),
         primary_key=True,
-        index=True,
     )
 
     bed: Mapped["Bed"] = relationship("Bed", back_populates="annotations")
+
+    __table_args__ = (
+        # Pages of ids for one assay, next to ix_bed_genome_id.
+        Index("ix_bed_metadata_assay_id", "assay", "id"),
+        # Accession lookups and the text half of sql_search.
+        Index(
+            "ix_bed_metadata_search",
+            "global_experiment_id",
+            "global_sample_id",
+            "cell_line",
+            "cell_type",
+            "tissue",
+            postgresql_using="gin",
+            postgresql_ops={
+                "cell_line": "gin_trgm_ops",
+                "cell_type": "gin_trgm_ops",
+                "tissue": "gin_trgm_ops",
+            },
+        ),
+    )
 
 
 class BedStats(Base):
@@ -443,14 +485,15 @@ class BedSets(Base):
     )
 
 
-# Make the pg_trgm extension available before the bedsets trigram GIN indexes are
-# built. Scoped to this table's creation so it runs only on first-time schema
+# Make the pg_trgm extension available before the trigram GIN indexes of these
+# tables are built. Scoped to their creation so it runs only on first-time schema
 # creation (not on every startup) and only on PostgreSQL.
-event.listen(
-    BedSets.__table__,
-    "before_create",
-    DDL("CREATE EXTENSION IF NOT EXISTS pg_trgm").execute_if(dialect="postgresql"),
-)
+for _table in (Bed.__table__, BedMetadata.__table__, BedSets.__table__):
+    event.listen(
+        _table,
+        "before_create",
+        DDL("CREATE EXTENSION IF NOT EXISTS pg_trgm").execute_if(dialect="postgresql"),
+    )
 
 
 class Universes(Base):
@@ -793,6 +836,7 @@ class BaseEngine:
         dsn: str | None = None,
         echo: bool = False,
         run_migrations: bool = False,
+        statement_timeout_seconds: int | None = None,
     ):
         """
         Initialize connection to the bedbase database. You can use the basic connection parameters
@@ -810,6 +854,9 @@ class BaseEngine:
             run_migrations: Upgrade the database to the latest Alembic revision
                 (``head``) before connecting. Safe on an already-migrated or
                 pre-existing database (the initial revision is idempotent).
+            statement_timeout_seconds: Postgres cancels any statement on this
+                engine that runs longer. None: no limit. Migrations use their own
+                engine and are never limited.
         """
         if not dsn:
             dsn = URL.create(
@@ -828,12 +875,21 @@ class BaseEngine:
                 migration_url = dsn.render_as_string(hide_password=False)
             self.run_db_migration(migration_url)
 
+        connect_args = dict(CONNECT_ARGS)
+        if statement_timeout_seconds:
+            # Sent when the connection opens, so it is there before the first
+            # query and lasts as long as the connection.
+            connect_args["options"] = (
+                f"-c statement_timeout={statement_timeout_seconds * 1000}"
+            )
+
         self._engine = create_engine(
             dsn,
             echo=echo,
             pool_pre_ping=True,  # test idle-in-pool connections before reuse
             pool_recycle=POOL_RECYCLE_SECONDS,
-            connect_args=dict(CONNECT_ARGS),
+            connect_args=connect_args,
+            json_serializer=dump_json,
         )
         self.create_schema(self._engine)
         self.check_db_connection()

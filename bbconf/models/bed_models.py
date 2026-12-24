@@ -4,7 +4,7 @@ from pydantic import BaseModel, ConfigDict, Field, field_validator
 
 from bbconf.const import DEFAULT_LICENSE
 
-from .base_models import FileModel
+from .base_models import FileModel, Notice
 
 
 class BedPlots(BaseModel):
@@ -179,6 +179,7 @@ class BedListResult(BaseModel):
     limit: int
     offset: int
     results: list[BedMetadataBasic]
+    notice: Notice | None = None  # filled in by bedhost, never here
 
 
 class BedBatchResult(BaseModel):
@@ -200,6 +201,7 @@ class BedListSearchResult(BaseModel):
     limit: int
     offset: int
     results: list[QdrantSearchResult] | None = None
+    notice: Notice | None = None  # filled in by bedhost, never here
 
 
 class TokenizedBedResponse(BaseModel):

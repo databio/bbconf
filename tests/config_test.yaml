@@ -3,10 +3,10 @@ path:
 #  vec2vec: databio/v2v-geo-hg38
 database:
   host: localhost
-  port: 5432
+  port: $BBCONF_TEST_DB_PORT  # conftest.py sets the defaults of both variables
   password: docker
   user: postgres
-  database: bedbase
+  database: $BBCONF_TEST_DB_NAME
 server:
   host: 0.0.0.0
   port: 8000

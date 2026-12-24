@@ -215,6 +215,7 @@ class BedBaseConfig:
             password=self._config.database.password,
             drivername=f"{self._config.database.dialect}+{self._config.database.driver}",
             run_migrations=self._config.database.run_migrations,
+            statement_timeout_seconds=self._config.database.statement_timeout_seconds,
         )
 
     def _init_qdrant_client(self) -> QdrantClient:

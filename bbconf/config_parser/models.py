@@ -2,7 +2,7 @@ import logging
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, computed_field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, computed_field, field_validator
 from yacman import load_yaml
 
 from bbconf.config_parser.const import (  # DEFAULT_VEC2VEC_MODEL,
@@ -33,6 +33,9 @@ class ConfigDB(BaseModel):
     dialect: str = DEFAULT_DB_DIALECT
     driver: str | None = DEFAULT_DB_DRIVER
     run_migrations: bool = False
+    # Postgres cancels any query that runs longer. Set it only in the config of
+    # a web server; loaders and exports need long queries. Unset: no limit.
+    statement_timeout_seconds: int | None = Field(None, gt=0)
 
     model_config = ConfigDict(extra="forbid")
 

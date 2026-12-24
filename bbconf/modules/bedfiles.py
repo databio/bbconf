@@ -1,8 +1,12 @@
 import datetime
 import os
+import re
+import threading
+from collections.abc import Sequence
 from logging import getLogger
 
 import numpy as np
+from cachetools import TTLCache
 from geniml.bbclient import BBClient
 from geniml.search.backends import QdrantBackend
 from gtars.models import RegionSet as GRegionSet
@@ -11,13 +15,25 @@ from qdrant_client import models
 from qdrant_client.http.exceptions import UnexpectedResponse
 from qdrant_client.http.models import PointStruct
 from qdrant_client.models import PointIdsList
-from sqlalchemy import and_, cast, delete, func, or_, select
+from sqlalchemy import (
+    Select,
+    and_,
+    cast,
+    delete,
+    func,
+    or_,
+    select,
+    text,
+    union,
+    update,
+)
 from sqlalchemy.dialects import postgresql
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, aliased, defer, selectinload
-from sqlalchemy.orm.attributes import flag_modified
+from sqlalchemy.orm.attributes import InstrumentedAttribute, flag_modified
 from tqdm import tqdm
 
+from bbconf.bulk import gentle_batches, wait_until_calm
 from bbconf.config_parser.bedbaseconfig import BedBaseConfig
 from bbconf.const import (
     DEFAULT_LICENSE,
@@ -43,6 +59,7 @@ from bbconf.exceptions import (
     TokenizeFileNotExistError,
     UniverseNotFoundError,
 )
+from bbconf.helpers import parse_accession
 from bbconf.models.bed_models import (
     BedBatchResult,
     BedClassification,
@@ -73,6 +90,9 @@ _LOGGER = getLogger(PKG_NAME)
 # Maximum number of identifiers accepted by get_batch in a single call. Larger
 # requests are rejected rather than served, to protect the DB/server.
 MAX_BATCH_SIZE = 1000
+
+# sql_search looks no further than this many matching files.
+MAX_SEARCH_MATCHES = 10_000
 
 # QDRANT_GENOME = "hg38"
 
@@ -112,6 +132,10 @@ class BedAgentBedFile:
         self._boto3_client = config.boto3_client
         self.config = config
         self.bb_agent = bbagent_obj
+
+        # Ids found by recent sql_search calls. At most 10,000 ids each (1 MB).
+        self._matches = TTLCache(maxsize=16, ttl=600)
+        self._matches_lock = threading.Lock()
 
     def get(self, identifier: str, full: bool = False) -> BedMetadataAll:
         """
@@ -190,7 +214,10 @@ class BedAgentBedFile:
                     _LOGGER.error(
                         f"Unknown file type: {result.name}. And is not in the model fields. Skipping.."
                     )
-            bed_stats = BedStatsModel(**bed_object.stats.__dict__)
+            if bed_object.stats:
+                bed_stats = BedStatsModel(**bed_object.stats.__dict__)
+            else:  # a file that was never processed has no row in bed_stats
+                bed_stats = BedStatsModel()
             bed_bedsets = []
             for relation in bed_object.bedsets:
                 bed_bedsets.append(
@@ -448,7 +475,7 @@ class BedAgentBedFile:
             result_list = []
 
         return BedListSearchResult(
-            count=self.bb_agent.get_stats().bedfiles_number,
+            count=self.bb_agent.count_beds(),
             limit=limit,
             offset=offset,
             results=result_list,
@@ -585,50 +612,65 @@ class BedAgentBedFile:
         Returns:
             List of bed file identifiers. ``count`` is the total number of
             matching records on the first page (``offset == 0`` and no
-            ``after``), and ``None`` on every other page, since the count query
-            is skipped there.
+            ``after``), up to an hour old, and ``None`` on every other page.
         """
-        statement = select(Bed)
-        count_statement = select(func.count(Bed.id))
-
-        # TODO: make it generic, like in PEPhub
+        # Pick the ids first, from an index alone, then load those rows by key.
+        # One joined query looks simpler, but Postgres then reads bed_metadata
+        # from its first row on every page: ``after`` limits only ``bed``.
+        statement = select(Bed.id)
         if genome:
-            statement = statement.where(and_(Bed.genome_alias == genome))
-            count_statement = count_statement.where(and_(Bed.genome_alias == genome))
-
+            statement = statement.where(Bed.genome_alias == genome)
         if bed_compliance:
-            statement = statement.where(and_(Bed.bed_compliance == bed_compliance))
-            count_statement = count_statement.where(
-                and_(Bed.bed_compliance == bed_compliance)
-            )
-
+            statement = statement.where(Bed.bed_compliance == bed_compliance)
         if after is not None:
             statement = statement.where(Bed.id > after)
             offset = 0
-
         statement = statement.order_by(Bed.id).limit(limit).offset(offset)
 
-        result_list = []
-        count = None
         with Session(self._sa_engine) as session:
-            bed_ids = session.scalars(statement)
-            if offset == 0 and after is None:
-                count = session.execute(count_statement).one()[0]
+            results = self._basic_records(session, session.scalars(statement).all())
 
-            for result in bed_ids:
-                annotation = StandardMeta(
-                    **result.annotations.__dict__ if result.annotations else {}
-                )
-                result_list.append(
-                    BedMetadataBasic(**result.__dict__, annotation=annotation)
-                )
+        count = None
+        if offset == 0 and after is None:
+            count = self.bb_agent.count_beds(
+                genome=genome, bed_compliance=bed_compliance
+            )
 
-        return BedListResult(
-            count=count,
-            limit=limit,
-            offset=offset,
-            results=result_list,
-        )
+        return BedListResult(count=count, limit=limit, offset=offset, results=results)
+
+    @staticmethod
+    def _basic_records(session: Session, ids: Sequence[str]) -> list[BedMetadataBasic]:
+        """
+        Load the records of a page of files, ordered by id.
+
+        Two lookups by key: one for ``bed``, one for ``bed_metadata``. A long page
+        is loaded in parts: for many ids at once, Postgres reads the whole table.
+
+        Args:
+            session: Open session.
+            ids: File identifiers of one page, in order.
+
+        Returns:
+            One record per identifier that exists.
+        """
+        records = []
+        for start in range(0, len(ids), MAX_BATCH_SIZE):
+            statement = (
+                select(Bed)
+                .where(Bed.id.in_(ids[start : start + MAX_BATCH_SIZE]))
+                .order_by(Bed.id)
+                .options(selectinload(Bed.annotations))
+            )
+            records.extend(
+                BedMetadataBasic(
+                    **bed.__dict__,
+                    annotation=StandardMeta(
+                        **(bed.annotations.__dict__ if bed.annotations else {})
+                    ),
+                )
+                for bed in session.scalars(statement)
+            )
+        return records
 
     def get_reference_validation(self, identifier: str) -> RefGenValidReturnModel:
         """
@@ -1468,8 +1510,18 @@ class BedAgentBedFile:
         offset: int = 0,
     ) -> BedListSearchResult:
         """
-        Search for bed files by using sql exact search.
-        This search will search files by id, name, and description.
+        Exact search. What is searched depends on the query:
+
+        - empty: every file that passes the filters
+        - a 32-character id: that file
+        - a GEO or ENCODE accession (GSE, GSM, ENCSR, ENCFF): its files, and files
+          with the accession in their name or description
+        - other text: name, description, cell line, cell type and tissue that
+          contain it, ignoring case. Text of 1 or 2 characters must equal the
+          whole value.
+
+        Results are ordered by id. The matching ids are kept for a few minutes, so
+        the next pages of the same search cost only the rows on them.
 
         Args:
             query: Text query.
@@ -1479,87 +1531,140 @@ class BedAgentBedFile:
             offset: Offset to start from.
 
         Returns:
-            List of bed file metadata.
+            Matching files. ``count`` stops at ``MAX_SEARCH_MATCHES``: that many or
+            more match, and no more than that can be paged through.
         """
-
-        _LOGGER.debug(f"Looking for: {query}")
-
-        statement = select(Bed).join(BedMetadata)
-
-        sql_search_str = f"%{query}%"
-        or_statement = or_(
-            Bed.id.ilike(sql_search_str),
-            Bed.name.ilike(sql_search_str),
-            Bed.description.ilike(sql_search_str),
-            BedMetadata.cell_line.ilike(sql_search_str),
-            BedMetadata.tissue.ilike(sql_search_str),
-            BedMetadata.cell_type.ilike(sql_search_str),
-        )
-
-        condition_statement = or_statement
-
-        if genome_alias := genome:
-            _LOGGER.debug(f"Filtering by genome: {genome_alias}")
-
-            condition_statement = and_(
-                Bed.genome_alias == genome_alias, condition_statement
-            )
-
-        if assay:
-            _LOGGER.debug(f"Filtering by assay: {assay}")
-
-            condition_statement = and_(BedMetadata.assay == assay, condition_statement)
-
-        statement = statement.where(condition_statement)
+        query = query.strip()
+        key = self._search_key(query, genome, assay)
+        with self._matches_lock:
+            ids = self._matches.get(key)
 
         with Session(self._sa_engine) as session:
-            statement = statement.limit(limit).offset(offset)
-            bed_objects = session.scalars(statement)
-            results = [
-                BedMetadataBasic(
-                    **bedfile_obj.__dict__,
-                    annotation=StandardMeta(
-                        **(
-                            bedfile_obj.annotations.__dict__
-                            if bedfile_obj.annotations
-                            else {}
-                        )
-                    ),
-                )
-                for bedfile_obj in bed_objects
-            ]
-            result_list = [
-                QdrantSearchResult(id=result.id, score=1, metadata=result)
-                for result in results
-            ]
+            if ids is None:
+                # One process, not three: memory on the server is short.
+                session.execute(text("SET LOCAL max_parallel_workers_per_gather = 0"))
+                # Always read a table from its start, or a search with more than
+                # MAX_SEARCH_MATCHES matches finds other files each time it runs.
+                session.execute(text("SET LOCAL synchronize_seqscans = off"))
+                ids = session.scalars(self._matching_ids(query, genome, assay)).all()
+                with self._matches_lock:
+                    self._matches[key] = ids
+            records = self._basic_records(session, ids[offset : offset + limit])
 
         return BedListSearchResult(
-            count=self._sql_search_count(condition_statement),
+            count=len(ids),
             limit=limit,
             offset=offset,
-            results=result_list,
+            results=[
+                QdrantSearchResult(id=record.id, score=1, metadata=record)
+                for record in records
+            ],
         )
 
-    def _sql_search_count(self, condition_statement) -> int:
+    @staticmethod
+    def _search_key(query: str, genome: str | None, assay: str | None) -> tuple:
+        """Under what ``sql_search`` keeps the matching ids."""
+        return query.strip().lower(), genome, assay
+
+    def search_is_cached(
+        self, query: str, genome: str | None = None, assay: str | None = None
+    ) -> bool:
         """
-        Get number of total found files in the database.
+        Whether ``sql_search`` still has the matching ids of this search.
+
+        If so, it reads only the rows of one page.
 
         Args:
-            condition_statement: Sql alchemy condition statement to filter results.
+            query: Text query.
+            genome: Genome alias filter.
+            assay: Assay filter.
 
         Returns:
-            Number of found files.
+            True if the search itself does not have to run again.
         """
+        return self._search_key(query, genome, assay) in self._matches
 
-        with Session(self._sa_engine) as session:
-            statement = (
-                select(func.count())
-                .select_from(Bed)
-                .join(BedMetadata)
-                .where(condition_statement)
+    @staticmethod
+    def _matching_ids(query: str, genome: str | None, assay: str | None) -> Select:
+        """
+        Build the statement that finds the ids for ``sql_search``.
+
+        Every branch can use an index, and reads at most ``MAX_SEARCH_MATCHES`` ids.
+
+        Args:
+            query: Text query, stripped.
+            genome: Genome alias filter.
+            assay: Assay filter.
+
+        Returns:
+            Statement that returns ids in order.
+        """
+        files = select(Bed.id).join(BedMetadata, BedMetadata.id == Bed.id)
+        if genome:
+            files = files.where(Bed.genome_alias == genome)
+        if assay:
+            files = files.where(BedMetadata.assay == assay)
+
+        if re.fullmatch("[0-9a-fA-F]{32}", query):
+            return files.where(Bed.id == query.lower())
+        if not query:
+            return files.order_by(Bed.id).limit(MAX_SEARCH_MATCHES)
+
+        if accession := parse_accession(query):
+            column = (
+                BedMetadata.global_experiment_id
+                if accession.is_experiment
+                else BedMetadata.global_sample_id
             )
-            count = session.execute(statement).one()
-        return count[0]
+            stored = cast([accession.stored], postgresql.ARRAY(postgresql.VARCHAR))
+            # Also in the text: 15,000 accessions stand only there. Not as the
+            # start of a longer number: GSE19 is not GSE192947.
+            _, _, number = accession.stored.partition(":")
+            word = f"{number}(?![0-9])"
+            conditions = (
+                column.contains(stored),
+                or_(*(c.regexp_match(word, "i") for c in (Bed.name, Bed.description))),
+            )
+        else:
+            pattern = re.sub(r"([\\%_])", r"\\\1", query)
+            if len(query) >= 3:  # shorter text has no trigram to look up
+                pattern = f"%{pattern}%"
+            conditions = (
+                or_(*(c.ilike(pattern) for c in columns))
+                for columns in (
+                    (Bed.name, Bed.description),
+                    (BedMetadata.cell_line, BedMetadata.cell_type, BedMetadata.tissue),
+                )
+            )
+
+        # One search per table: a single OR over both tables cannot use the
+        # indexes. Each stops early, so a common word does not read it all.
+        found = union(
+            *(
+                files.where(condition).limit(MAX_SEARCH_MATCHES).subquery().select()
+                for condition in conditions
+            )
+        ).subquery()
+        return select(found.c.id).order_by(found.c.id).limit(MAX_SEARCH_MATCHES)
+
+    def _purge_index_flag(self, session: Session, flag: InstrumentedAttribute) -> None:
+        """
+        Mark all files as not indexed, one batch at a time.
+
+        Args:
+            session: Sqlalchemy session.
+            flag: Bed.indexed or Bed.file_indexed.
+        """
+        _LOGGER.info("Purging indexed files in the database ...")
+        ids = session.scalars(select(Bed.id).where(flag.is_(True))).all()
+        session.commit()
+        for batch in gentle_batches(ids):
+            session.execute(
+                update(Bed).where(Bed.id.in_(batch)).values({flag: False}),
+                execution_options={"synchronize_session": False},
+            )
+            session.commit()
+        _LOGGER.info("Purged indexed files in the database successfully!")
 
     def reindex_qdrant(self, batch: int = 100, purge: bool = False) -> None:
         """
@@ -1571,18 +1676,17 @@ class BedAgentBedFile:
 
         Args:
             batch: Number of files to upload in one batch.
+            purge: Resets file_indexed in database for all files to False. To
+                continue a reindex that stopped after this step, leave it out.
         """
         bb_client = BBClient()
 
         with Session(self._sa_engine) as session:
             if purge:
-                _LOGGER.info("Purging indexed files in the database ...")
-                session.query(Bed).update({Bed.file_indexed: False})
-                session.commit()
-                _LOGGER.info("Purged indexed files in the database successfully!")
+                self._purge_index_flag(session, Bed.file_indexed)
 
             statement = (
-                select(Bed)
+                select(Bed.id)
                 .join(BedMetadata, Bed.id == BedMetadata.id)
                 .where(
                     and_(
@@ -1595,83 +1699,72 @@ class BedAgentBedFile:
                 .limit(150000)
             )
 
-            annotation_results = session.scalars(statement)
-
-            results: list[Bed] = [result for result in annotation_results]
-            if not results:
+            ids = session.scalars(statement).all()
+            session.commit()
+            if not ids:
                 _LOGGER.info("No files to reindex in qdrant.")
                 return None
 
-            with tqdm(total=len(results), position=0, leave=True) as pbar:
-                points_list = []
-                processed_number = 0
-                for record in results:
-                    try:
-                        bed_region_set_obj = GRegionSet(bb_client.seek(record.id))
-                    except FileNotFoundError:
-                        bed_region_set_obj = bb_client.load_bed(record.id)
-                    except RuntimeError:
-                        _LOGGER.warning(f"Unable to open file: {record.id}")
-                        continue
-                    except Exception:
-                        _LOGGER.warning(
-                            f"File not found or corrupted. Skipping.. {record.id}"
-                        )
-                        continue
+            with tqdm(total=len(ids), position=0, leave=True) as pbar:
+                for start in range(0, len(ids), batch):
+                    wait_until_calm()
+                    chunk = select(Bed).where(Bed.id.in_(ids[start : start + batch]))
+                    points_list = []
+                    for record in session.scalars(chunk).all():
+                        try:
+                            bed_region_set_obj = GRegionSet(bb_client.seek(record.id))
+                        except FileNotFoundError:
+                            bed_region_set_obj = bb_client.load_bed(record.id)
+                        except RuntimeError:
+                            _LOGGER.warning(f"Unable to open file: {record.id}")
+                            continue
+                        except Exception:
+                            _LOGGER.warning(
+                                f"File not found or corrupted. Skipping.. {record.id}"
+                            )
+                            continue
 
-                    pbar.set_description(f"Processing file: {record.id}")
+                        pbar.set_description(f"Processing file: {record.id}")
 
-                    file_embedding = self._embed_file(bed_region_set_obj)
+                        file_embedding = self._embed_file(bed_region_set_obj)
 
-                    bed_metadata = VectorMetadata(
-                        id=record.id,
-                        name=record.name,
-                        description=record.description,
-                        genome_alias=record.genome_alias,
-                        genome_digest=record.genome_digest,
-                        cell_line=record.annotations.cell_line,
-                        cell_type=record.annotations.cell_type,
-                        tissue=record.annotations.tissue,
-                        target=record.annotations.target,
-                        treatment=record.annotations.treatment,
-                        assay=record.annotations.assay,
-                        species_name=record.annotations.species_name,
-                    )
-
-                    record.file_indexed = True
-
-                    points_list.append(
-                        PointStruct(
+                        bed_metadata = VectorMetadata(
                             id=record.id,
-                            vector=file_embedding.tolist()[0],
-                            payload=(bed_metadata.model_dump()),
+                            name=record.name,
+                            description=record.description,
+                            genome_alias=record.genome_alias,
+                            genome_digest=record.genome_digest,
+                            cell_line=record.annotations.cell_line,
+                            cell_type=record.annotations.cell_type,
+                            tissue=record.annotations.tissue,
+                            target=record.annotations.target,
+                            treatment=record.annotations.treatment,
+                            assay=record.annotations.assay,
+                            species_name=record.annotations.species_name,
                         )
+
+                        record.file_indexed = True
+
+                        points_list.append(
+                            PointStruct(
+                                id=record.id,
+                                vector=file_embedding.tolist()[0],
+                                payload=(bed_metadata.model_dump()),
+                            )
+                        )
+                        pbar.update(1)
+
+                    if not points_list:
+                        continue
+                    pbar.set_description("Uploading points to qdrant using batch...")
+                    operation_info = self.config.qdrant_file_backend.qd_client.upsert(
+                        collection_name=self.config.config.qdrant.file_collection,
+                        points=points_list,
                     )
-                    processed_number += 1
+                    assert operation_info.status == "completed"
+                    session.commit()
+                    pbar.write(f"Indexed {len(points_list)} files.")
 
-                    if processed_number % batch == 0:
-                        pbar.set_description(
-                            "Uploading points to qdrant using batch..."
-                        )
-                        operation_info = self.config.qdrant_file_backend.qd_client.upsert(
-                            collection_name=self.config.config.qdrant.file_collection,
-                            points=points_list,
-                        )
-                        pbar.write("Uploaded batch to qdrant.")
-                        points_list = []
-                        assert operation_info.status == "completed"
-
-                        session.commit()
-
-                    pbar.write(f"File: {record.id} successfully indexed.")
-                    pbar.update(1)
-
-            _LOGGER.info("Uploading points to qdrant using batches...")
-            operation_info = self.config.qdrant_file_backend.qd_client.upsert(
-                collection_name=self.config.config.qdrant.file_collection,
-                points=points_list,
-            )
-            assert operation_info.status == "completed"
             return None
 
     def delete_qdrant_point(self, identifier: str) -> None:
@@ -2204,7 +2297,8 @@ class BedAgentBedFile:
 
         Args:
             batch: Number of files to embed and upload in one batch.
-            purge: Resets indexed in database for all files to False.
+            purge: Resets indexed in database for all files to False. To
+                continue a reindex that stopped after this step, leave it out.
 
         Returns:
             None.
@@ -2212,7 +2306,7 @@ class BedAgentBedFile:
 
         # Add column that will indicate if this file is indexed or not
         statement = (
-            select(Bed)
+            select(Bed.id)
             .join(BedMetadata, Bed.id == BedMetadata.id)
             .where(Bed.indexed.is_(False))
         )
@@ -2220,18 +2314,17 @@ class BedAgentBedFile:
 
         with Session(self._sa_engine) as session:
             if purge:
-                _LOGGER.info("Purging indexed files in the database ...")
-                session.query(Bed).update({Bed.indexed: False})
-                session.commit()
-                _LOGGER.info("Purged indexed files in the database successfully!")
+                self._purge_index_flag(session, Bed.indexed)
 
-            _LOGGER.info("Fetching data from the database ...")
-            results = list(session.scalars(statement))
-            _LOGGER.info("Fetch data successfully!")
+            ids = session.scalars(statement).all()
+            session.commit()
 
-            with tqdm(total=len(results), position=0, leave=True) as pbar:
-                for start in range(0, len(results), batch):
-                    chunk = results[start : start + batch]
+            with tqdm(total=len(ids), position=0, leave=True) as pbar:
+                for start in range(0, len(ids), batch):
+                    wait_until_calm()
+                    chunk = session.scalars(
+                        select(Bed).where(Bed.id.in_(ids[start : start + batch]))
+                    ).all()
                     texts = [
                         f"biosample is {result.annotations.cell_line} / {result.annotations.cell_type} / "
                         f"{result.annotations.tissue} with target {result.annotations.target} "
@@ -2281,7 +2374,7 @@ class BedAgentBedFile:
                         collection_name=collection,
                         points=points,
                         # wait for the last batch only
-                        wait=start + batch >= len(results),
+                        wait=start + batch >= len(ids),
                     )
                     _LOGGER.info(operation_info.status)
                     assert (
@@ -2291,7 +2384,7 @@ class BedAgentBedFile:
                     for result in chunk:
                         result.indexed = True
                     session.commit()
-                    pbar.write(f"Indexed {start + len(chunk)} of {len(results)} files.")
+                    pbar.write(f"Indexed {start + len(chunk)} of {len(ids)} files.")
                     pbar.update(len(chunk))
 
         return None
@@ -2395,7 +2488,7 @@ class BedAgentBedFile:
             )
 
         if with_metadata:
-            count = self.bb_agent.get_stats().bedfiles_number
+            count = self.bb_agent.count_beds()
         else:
             count = 0
 
@@ -2403,105 +2496,5 @@ class BedAgentBedFile:
             count=count,
             limit=limit,
             offset=offset,
-            results=result_list,
-        )
-
-    def search_external_file(self, source: str, accession: str) -> BedListSearchResult:
-        """
-        Search for bed files by external source and accession number.
-        e.g. source='geo', accession='GSE12345'.
-
-        Args:
-            source: External source, e.g. 'geo' or 'encode'.
-            accession: Accession number, e.g. 'GSE12345' or 'ENCSR12345'.
-
-        Returns:
-            List of bed file metadata.
-        """
-
-        if source not in ["geo", "encode"]:
-            raise BedBaseConfError(
-                f"Source {source} is not supported. Supported sources are: 'geo', 'encode'."
-            )
-
-        if source == "geo" and accession.upper().startswith("GSE"):
-            statement = (
-                select(Bed)
-                .join(BedMetadata, Bed.id == BedMetadata.id)
-                .where(
-                    BedMetadata.global_experiment_id.contains(
-                        cast(
-                            [f"{source}:{accession}"],
-                            postgresql.ARRAY(postgresql.VARCHAR),
-                        )
-                    )
-                )
-            )
-        elif source == "geo" and accession.upper().startswith("GSM"):
-            statement = (
-                select(Bed)
-                .join(BedMetadata, Bed.id == BedMetadata.id)
-                .where(
-                    BedMetadata.global_sample_id.contains(
-                        cast(
-                            [f"{source}:{accession}"],
-                            postgresql.ARRAY(postgresql.VARCHAR),
-                        )
-                    )
-                )
-            )
-        elif source == "encode" and accession.upper().startswith("ENCSR"):
-            accession = accession.upper()
-            statement = (
-                select(Bed)
-                .join(BedMetadata, Bed.id == BedMetadata.id)
-                .where(
-                    BedMetadata.global_experiment_id.contains(
-                        cast(
-                            [f"{source}:{accession}"],
-                            postgresql.ARRAY(postgresql.VARCHAR),
-                        )
-                    )
-                )
-            )
-            print(statement)
-        else:
-            statement = (
-                select(Bed)
-                .join(BedMetadata, Bed.id == BedMetadata.id)
-                .where(
-                    BedMetadata.global_sample_id.contains(
-                        cast(
-                            [f"{source}:{accession}"],
-                            postgresql.ARRAY(postgresql.VARCHAR),
-                        )
-                    )
-                )
-            )
-
-        with Session(self._sa_engine) as session:
-            bed_objects = session.scalars(statement)
-            results = [
-                BedMetadataBasic(
-                    **bedfile_obj.__dict__,
-                    annotation=StandardMeta(
-                        **(
-                            bedfile_obj.annotations.__dict__
-                            if bedfile_obj.annotations
-                            else {}
-                        )
-                    ),
-                )
-                for bedfile_obj in bed_objects
-            ]
-            result_list = [
-                QdrantSearchResult(id=result.id, score=1, metadata=result)
-                for result in results
-            ]
-
-        return BedListSearchResult(
-            count=len(result_list),
-            limit=len(result_list),
-            offset=0,
             results=result_list,
         )

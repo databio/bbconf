@@ -2,10 +2,11 @@ import os
 
 import pytest
 from sqlalchemy.orm import Session
-from sqlalchemy.sql import select
+from sqlalchemy.sql import select, update
 
 from bbconf.db_utils import Bed, BedSets, BedStats
 from bbconf.exceptions import BedbaseS3ConnectionError, BedSetNotFoundError
+from bbconf.models.bed_models import BedStatsModel
 
 from .conftest import DATA_PATH, SERVICE_UNAVAILABLE
 from .utils import BED_TEST_ID, BEDSET_TEST_ID, ContextManagerDBTesting
@@ -74,6 +75,25 @@ class TestBedset:
             assert result.statistics.mean is not None
             assert result.plots is not None
             assert result.bedfile_count == 1
+
+    @pytest.mark.parametrize("missing", ["bedset_means", "bedset_standard_deviation"])
+    def test_get_bedset_without_statistics(self, bbagent_obj, missing):
+        with ContextManagerDBTesting(
+            config=bbagent_obj.config, add_data=True, bedset=True
+        ):
+            with Session(bbagent_obj.config.db_engine.engine) as session:
+                session.execute(update(BedSets).values({missing: None}))
+                session.commit()
+
+            page = bbagent_obj.bedset.get(BEDSET_TEST_ID, full=True).statistics
+            route = bbagent_obj.bedset.get_statistics(BEDSET_TEST_ID)
+
+        for stats in (page, route):
+            empty, kept = stats.mean, stats.sd
+            if missing != "bedset_means":
+                empty, kept = kept, empty
+            assert empty == BedStatsModel()
+            assert kept.number_of_regions == 1
 
     def test_get_metadata_not_full(self, bbagent_obj):
         with ContextManagerDBTesting(

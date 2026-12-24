@@ -93,7 +93,7 @@ builds, including the `pg_trgm` extension and the trigram / partial / expression
 indexes.
 
 To update schema for desirable database, use different database url in `alembic.ini`, 
-otherwise run test database
+otherwise run test database (see `tests/README.md`)
 
 ### Creating a new revision
 
@@ -133,3 +133,17 @@ database:
 > **Note:** enable this only after the database has been stamped/upgraded to a
 > known revision. Turning it on against an un-stamped existing database will fail
 > on startup, because the baseline revision creates tables that already exist.
+
+## Time limit on queries
+
+By default a query may run as long as it needs. A web server should set a limit,
+so that a query whose caller has left does not keep the database busy:
+
+```yaml
+database:
+  statement_timeout_seconds: 20
+```
+
+Postgres then cancels any statement of this `BedBaseAgent` that runs longer, and
+SQLAlchemy raises an `OperationalError` (SQLSTATE `57014`). Leave the setting out of
+the config of a loader or an export. The statements of a migration have no such limit.

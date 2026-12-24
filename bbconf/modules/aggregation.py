@@ -85,6 +85,7 @@ def aggregate_collection(
     engine: Engine,
     bed_ids: List[str],
     precision: int = DEFAULT_PRECISION,
+    statement_seconds: Optional[int] = None,
 ) -> BedSetDistributions:
     """Aggregate per-file distributions into collection-level stats.
 
@@ -98,12 +99,12 @@ def aggregate_collection(
         ``files x chromosomes x bins`` intermediate rows. For very large
         collections (see ``LARGE_COLLECTION_WARN_THRESHOLD``) this may exhaust
         ``work_mem``, spill to temp disk, or trip a PostgreSQL statement
-        timeout, raising an error. Callers that must tolerate this (e.g.
-        ``BedAgentBedSet.create``) should wrap the call and degrade gracefully.
+        timeout, raising an ``OperationalError``.
 
     :param engine: SQLAlchemy engine
     :param bed_ids: list of bed file identifiers
     :param precision: decimal places for stored floats (default 3)
+    :param statement_seconds: time limit per statement, instead of the connection's own
     :return: BedSetDistributions with aggregated distributions
     """
     if not bed_ids:
@@ -120,6 +121,10 @@ def aggregate_collection(
         )
 
     with Session(engine) as session:
+        if statement_seconds:
+            # As SET LOCAL: until this transaction ends.
+            limit = func.set_config("statement_timeout", f"{statement_seconds}s", True)
+            session.execute(select(limit))
         composition = _aggregate_composition(session, bed_ids)
         scalar_summaries = _aggregate_scalars(session, bed_ids)
         region_distribution = _aggregate_region_distribution(session, bed_ids)

@@ -345,15 +345,6 @@ def get_assay_list():
     print(results)
 
 
-def external_search():
-    from bbconf import BedBaseAgent
-
-    agent = BedBaseAgent(config="/home/bnt4me/virginia/repos/bedhost/config.yaml")
-
-    result = agent.bed.search_external_file("geo", "gsm1399546")
-    result
-
-
 def reindex_files():
     from bbconf import BedBaseAgent
 
@@ -376,7 +367,6 @@ if __name__ == "__main__":
     # get_genomes()
     new_search()
 
-    # external_search()
     # get_assay_list()
 
     # reindex_files()
